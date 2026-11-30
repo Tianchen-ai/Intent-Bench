@@ -24,8 +24,14 @@ def prepare_input_oracle(specification, data=None):
 
     if data is None:
         data = load(specification["inputs"])()
-    ref_name = specification["reference"] if "reference" in specification else data.reference
-    function = getattr(cpu_runtime, ref_name)
+    reference = specification.get("reference") or data.reference
+    function = getattr(cpu_runtime, reference)
+    if "tolerance" in specification:
+        from .implementations.context import Tolerance
+
+        tolerance = Tolerance(**specification["tolerance"])
+    else:
+        tolerance = data.tolerance
     state = {}
 
     def launch():
@@ -35,7 +41,7 @@ def prepare_input_oracle(specification, data=None):
         launch,
         lambda: state["output"],
         device="cpu",
-        tolerance=getattr(data, "tolerance", None),
+        tolerance=tolerance,
         metadata={"numerical_reference": function.__name__},
     )
 

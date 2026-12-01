@@ -92,14 +92,5 @@ PROVIDER = ReferenceProvider(
             )
             for name in _ADVANCED_NAMES
         ),
-        *(
-            ProviderClaim(
-                tag="corpus/mojo/" + kernel,
-                implementation="mojo",
-                device_kinds=("cpu",),
-                prepare=partial(_prepare_corpus_advanced_mojo, kernel),
-            )
-            for kernel in _ADVANCED_NAMES
-        ),
     ),
 )

@@ -26,15 +26,35 @@ def prepare(definition, args, env, backend="triton"):
         bound_args,
         env,
         device,
+        author_program=getattr(definition, "name", None) or getattr(definition, "__name__", None),
         extra_metadata={"candidate": target.get("candidate"), "operator_entry": entry},
     )
 
 
-def registrations(resolve_definition):
+def registrations(resolve_definition, *, workload_tag: str | None = None):
     """Register intent-v2:<exit> implementations dynamically for every declared product exit."""
 
     def _prepare_exit(backend, case, inputs, env):
-        return prepare(resolve_definition(inputs), inputs, env, backend=backend)
+        import inspect
+
+        defn = (
+            resolve_definition(inputs, env)
+            if len(inspect.signature(resolve_definition).parameters) >= 2
+            else resolve_definition(inputs)
+        )
+        if workload_tag is not None:
+            from ..intent_examples import load_intent_examples
+            from .v2_program import resolve_variant_symbol
+
+            examples = load_intent_examples(env)
+            device = resolve_backend_device(env, backend, is_v2_exit=True)
+            default_sym = getattr(defn, "name", None) or getattr(defn, "__name__", "")
+            sym = resolve_variant_symbol(
+                workload_tag, default_sym, case=case, env=env, device=device
+            )
+            if sym and sym != default_sym:
+                defn = getattr(examples, sym)
+        return prepare(defn, inputs, env, backend=backend)
 
     return {
         "intent-v2:" + backend: Implementation(

@@ -194,11 +194,9 @@ def test_oracle_capture_transfers_numerical_permissions(tmp_path):
     assert validated[0]["numerical_verdict"]["permissions"]["allow_subnormal_ftz"] is True
 
 
-def test_provenance_records_cimeas1_and_rejects_commit_or_stale_mismatch():
+def test_provenance_records_lightweight_versions():
     import hashlib
     from compilerinfra.measured import artifact_provenance
-    from intent_bench.results import table
-    from intent_bench.service import RunOutcome
 
     payload = b'{"version":2}'
     header = {
@@ -249,58 +247,14 @@ def test_provenance_records_cimeas1_and_rejects_commit_or_stale_mismatch():
     cand_ok = rows_ok[1]
     assert cand_ok.status == "passed" and cand_ok.speedup > 0
     prov = cand_ok.metadata["provenance"]
-    assert prov["passed"] is True
     assert prov["artifact"]["source"] == "CIMEAS1"
     assert prov["components"]["product"]["revision"] == "111111111111"
     assert prov["components"]["mock_cc"]["version"] == "1.2.3"
 
-    bench_bad = Workload(
-        "prov_bad",
-        [Case("one")],
-        lambda c, s: (np.ones(4, dtype=np.float32),),
-        {
-            "base": callable_implementation("base", lambda x: x + 1),
-            "cand": Implementation(
-                "cand",
-                make_prepare(
-                    {
-                        "product": {"source_revision": "222222222222"},
-                        "downstream_toolchains": {
-                            "mock_launcher": {
-                                "version": "0.2.0",
-                                "mtime_ns": 1_700_000_000_000_000_000,
-                                "source_mtime_ns": 1_700_100_000_000_000_000,
-                            }
-                        },
-                    }
-                ),
-            ),
-        },
-        oracle=lambda c, a: a[0] + 1,
-    )
-    rows_bad = benchmark(bench_bad, baseline="base", measurement=Measurement(scope="host_call", samples=2, warmup=0))
-    cand_bad = rows_bad[1]
-    assert cand_bad.correctness == "passed"
-    assert cand_bad.status == "provenance_mismatch"
-    assert cand_bad.speedup is None
-    assert "revision_mismatch" in cand_bad.error or "111111111111" in cand_bad.error
-    assert "older than source" in cand_bad.error
-    assert RunOutcome(rows_bad, bench_bad).exit_code == 1
-    rendered = table(rows_bad)
-    assert "provenance_mismatch" in rendered
-
     def failing_prepare(case, args, env):
         err = RuntimeError("downstream dialect op mismatch")
         err.stage = "compile"
-        err.provenance = {
-            "downstream_toolchains": {
-                "mock_launcher": {
-                    "version": "0.2.0",
-                    "mtime_ns": 1_700_000_000_000_000_000,
-                    "source_mtime_ns": 1_700_100_000_000_000_000,
-                }
-            }
-        }
+        err.provenance = {"downstream_toolchains": {"mock_launcher": {"version": "0.2.0"}}}
         raise err
 
     bench_fail = Workload(
@@ -312,5 +266,260 @@ def test_provenance_records_cimeas1_and_rejects_commit_or_stale_mismatch():
     )
     row_fail, = benchmark(bench_fail, measurement=Measurement(enabled=False))
     assert row_fail.status == "compilation_failed"
-    assert row_fail.error.startswith("[provenance_mismatch:")
-    assert "mock_launcher" in row_fail.error
+    assert row_fail.metadata["provenance"]["components"]["mock_launcher"]["version"] == "0.2.0"
+
+def test_contention_dispersion_and_shared_lock(tmp_path, monkeypatch):
+    import fcntl
+    from compilerinfra_bench import device_lock_path, device_window, evaluate_round_dispersion
+    from intent_bench.results import table
+    from intent_bench.service import RunOutcome
+
+    shared_locks = tmp_path / "shared_locks"
+    monkeypatch.setenv("COMPILERINFRA_BENCH_LOCK_DIR", str(shared_locks))
+
+    def make_steady_prepare(samples):
+        def prepare(case, args, env):
+            out = args[0] + 1
+            return PreparedCall(
+                launch=lambda: None,
+                result=lambda: out,
+                native_measure=lambda settings: list(samples),
+                timing="mock_native",
+                device="cpu",
+            )
+
+        return prepare
+
+    # 1. Gross within-run dispersion emits an advisory warning without invalidating the row.
+    wl_disp = Workload(
+        "contended_disp",
+        [Case("one")],
+        lambda c, s: (np.ones(4, dtype=np.float32),),
+        {
+            "base": Implementation("base", make_steady_prepare([8.00, 8.05, 8.02, 8.01, 8.03, 8.02])),
+            "noisy": Implementation("noisy", make_steady_prepare([7.02, 7.10, 15.80, 15.90, 7.05, 15.84])),
+        },
+        oracle=lambda c, a: a[0] + 1,
+    )
+    rows = benchmark(wl_disp, baseline="base", measurement=Measurement(samples=6, warmup=0))
+    base_row, noisy_row = rows
+    assert base_row.status == "passed"
+    assert noisy_row.correctness == "passed"
+    assert noisy_row.status == "passed"
+    assert noisy_row.speedup is not None
+    assert noisy_row.metadata["contention"]["warn"] is True
+    assert RunOutcome(rows, tmp_path).exit_code == 0
+    cli_text = table(rows)
+    assert "WARNING [contention]:" in cli_text
+    assert "contention_warning:" in cli_text
+
+    # 2. External CPU occupancy emits an advisory warning while keeping status passed.
+    from compilerinfra_bench.devices import find_device_adapter
+
+    cpu_adapter = find_device_adapter("cpu")
+    monkeypatch.setattr(cpu_adapter, "begin_occupancy_probe", lambda dev: {"mock": True})
+    monkeypatch.setattr(
+        cpu_adapter,
+        "end_occupancy_probe",
+        lambda dev, snap: {
+            "warn": True,
+            "reason": "external processes on timed CPUs (0..7) consumed 12 ticks",
+        },
+    )
+    wl_occ = Workload(
+        "contended_occ",
+        [Case("one")],
+        lambda c, s: (np.ones(4, dtype=np.float32),),
+        {"cand": Implementation("cand", make_steady_prepare([7.02, 7.03, 7.01, 7.02, 7.04, 7.02]))},
+        oracle=lambda c, a: a[0] + 1,
+    )
+    occ_row, = benchmark(wl_occ, measurement=Measurement(samples=6, warmup=0))
+    assert occ_row.status == "passed"
+    assert occ_row.metadata["contention"]["warn"] is True
+    assert "consumed 12 ticks" in occ_row.metadata["contention"]["summary"]
+
+    # 3. Cross-round median drift reports an advisory warning.
+    drift = evaluate_round_dispersion(
+        [[7.01, 7.02, 7.03, 7.02], [15.80, 15.84, 15.88, 15.84], [7.09, 7.10, 7.11, 7.10]]
+    )
+    assert drift["warn"] is True
+    assert drift["rel_drift"] > 1.0
+
+    # 4. Canonical device lock (`compilerinfra-<device>.lock`) unifies CPU locks and is re-entrant under outer flock.
+    expected_cpu_lock = device_lock_path("cpu")
+    assert expected_cpu_lock == shared_locks / "compilerinfra-cpu.lock"
+    assert expected_cpu_lock.is_file()
+    assert device_lock_path("cuda") == device_lock_path("cuda:0") == shared_locks / "compilerinfra-cuda-0.lock"
+    assert device_lock_path("mlu") == device_lock_path("mlu:0") == shared_locks / "compilerinfra-mlu-0.lock"
+    with expected_cpu_lock.open("r") as outer_fd:
+        fcntl.flock(outer_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with device_window("cpu"):
+            pass
+
+
+def test_declarative_strongest_reference_selection():
+    from compilerinfra_bench import CandidateMeasurement, select_strongest_reference
+    from intent_bench.scoreboard import scoreboard_candidates_for
+
+    # 1. All 64 scoreboard workloads declaratively expose compiled + eager/library candidates.
+    cpu_rms = scoreboard_candidates_for("rms_norm_backward", device_kind="cpu")
+    by_impl = {c["implementation"]: c["category"] for c in cpu_rms}
+    assert by_impl["inductor"] == "compiled"
+    assert by_impl["aten:cpu"] == "eager"
+    assert by_impl["torch"] == "eager"
+
+    # Non-primary semantic tiers (parallel_decay on retention_recurrence, welford on program/layer_norm) stay excluded.
+    ret_cuda = {c["implementation"] for c in scoreboard_candidates_for("group7/retention_recurrence", device_kind="cuda")}
+    assert "torch" not in ret_cuda
+    assert {"aten:source", "inductor"}.issubset(ret_cuda)
+    ln_cpu = {c["implementation"] for c in scoreboard_candidates_for("program/layer_norm", device_kind="cpu")}
+    assert "torch" not in ln_cpu and "ggml" not in ln_cpu and "aten:cpu" not in ln_cpu
+    assert {"mojo", "aten:source", "inductor"}.issubset(ln_cpu)
+
+    # 2. Primary baseline picks fastest across compiled/library/eager; eager stays auxiliary.
+    v2_rounds = ([13000.0, 13050.0, 13100.0, 13050.0],) * 3
+    sel = select_strongest_reference(
+        v2_rounds,
+        [
+            CandidateMeasurement("aten:cpu", "eager", "passed", ([118000.0, 118100.0, 118200.0, 118050.0],) * 3),
+            CandidateMeasurement("inductor", "compiled", "passed", ([8550.0, 8600.0, 8650.0, 8600.0],) * 3),
+        ],
+    )
+    assert sel.reference == "inductor"
+    assert sel.classification == "slower"
+    assert sel.classification_zh == "慢"
+    assert sel.eager_reference == "aten:cpu"
+    assert sel.eager_us == 118075.0
+    assert sel.compiled_status == "selected"
+
+    # 3. Failed Inductor records explicit reason and falls back to next-strongest valid reference.
+    sel_fb = select_strongest_reference(
+        ([50.0, 51.0, 50.5, 50.2],) * 3,
+        [
+            CandidateMeasurement(
+                "inductor",
+                "compiled",
+                "compilation_failed",
+                (),
+                error="BackendCompilerFailed: cnas cannot load .mlisa",
+            ),
+            CandidateMeasurement("cnnl", "library", "passed", ([65.0, 66.0, 65.5, 65.2],) * 3),
+            CandidateMeasurement("aten:source", "eager", "passed", ([420.0, 422.0, 421.0, 420.5],) * 3),
+        ],
+    )
+    assert sel_fb.reference == "cnnl"
+    assert sel_fb.classification == "faster"
+    assert sel_fb.eager_reference == "aten:source"
+    assert sel_fb.compiled_status == "failed"
+    assert "cnas cannot load .mlisa" in sel_fb.compiled_note
+
+
+def test_scoreboard_uses_recorded_timer_floor():
+    from compilerinfra_bench import CandidateMeasurement
+    from intent_bench.scoreboard import evaluate_scoreboard_row
+
+    def measurement(name, us, floor):
+        return CandidateMeasurement.from_results([{
+            "implementation": name, "status": "passed", "samples_ms": [us / 1000] * 5,
+            "metadata": {"timer_floor_us": floor},
+        }])
+
+    for label in ("5090d", "other"):
+        for floor, expected in ((0.5, "faster"), (1.5, "tie")):
+            selection, _ = evaluate_scoreboard_row(
+                measurement("v2", 6, 0.5), [measurement("reference", 7, floor)],
+                device=label, exit_name="triton", workload="softmax", case="short",
+            )
+            assert selection.classification == expected
+
+
+def test_mlu_softmax_approximate_div_tier_and_readme_sync(tmp_path):
+    import csv
+    from intent_bench.implementations.v2_program import resolve_variant_symbol
+    from intent_bench.model import Environment
+    from intent_bench.scoreboard import (
+        SCOREBOARD_FIELDS,
+        SCOREBOARD_README_END,
+        SCOREBOARD_README_START,
+        infer_semantic_tier,
+        scoreboard_candidates_for,
+        sync_readme_scoreboard_blocks,
+    )
+
+    # 1. MLU default tier (strict RN) selects aten:source and excludes non-RN CNNL/torch.
+    mlu_def_row = {c["implementation"] for c in scoreboard_candidates_for("softmax", device_kind="mlu", tier="default")}
+    assert "aten:source" in mlu_def_row
+    assert "cnnl" not in mlu_def_row
+    mlu_def_prog = {c["implementation"] for c in scoreboard_candidates_for("program/softmax", device_kind="mlu", tier="default")}
+    assert "aten:source" in mlu_def_prog
+    assert "cnnl" not in mlu_def_prog and "torch" not in mlu_def_prog
+
+    # 2. MLU approximate_div tier pairs CNNL with softmax_approximate_div / softmax_f32_approximate_div.
+    mode_str = "归一化商 fastmath<arcp,afn>；u10 exp，IEEE 次正规数"
+    assert infer_semantic_tier(mode_str, "64x1024-float16") == "approximate_div"
+    mlu_app_row = {c["implementation"] for c in scoreboard_candidates_for("softmax", device_kind="mlu", tier="approximate_div")}
+    assert "cnnl" in mlu_app_row
+    env_app = Environment(device="mlu:0", options={"compilerinfra": {"semantic_tier": "approximate_div"}})
+    assert resolve_variant_symbol("softmax", "softmax", env=env_app, device="mlu:0") == "softmax_approximate_div"
+    assert resolve_variant_symbol("softmax", "softmax_f32", env=env_app, device="mlu:0") == "softmax_f32_approximate_div"
+    assert resolve_variant_symbol("program/softmax", "softmax", env=env_app, device="mlu:0") == "softmax_approximate_div"
+
+    # CPU and CUDA candidates remain unchanged.
+    cuda_row = {c["implementation"] for c in scoreboard_candidates_for("softmax", device_kind="cuda", tier="default")}
+    assert {"inductor", "triton", "cutile", "torch", "aten:source"}.issubset(cuda_row)
+
+    # 3. Marked README blocks refresh automatically from scoreboard CSV.
+    csv_file = tmp_path / "sb.csv"
+    with csv_file.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(SCOREBOARD_FIELDS))
+        writer.writeheader()
+        for ex, dev, cls in [("triton", "5090d", "快"), ("bangc", "mlu370", "无有效对照")]:
+            row = {k: "" for k in SCOREBOARD_FIELDS}
+            row.update(device=dev, exit=ex, workload="softmax", case="author", classification=cls)
+            writer.writerow(row)
+    en_md = tmp_path / "README.md"
+    zh_md = tmp_path / "README.zh-CN.md"
+    en_md.write_text(f"# Title\n{SCOREBOARD_README_START}\nold\n{SCOREBOARD_README_END}\nFooter\n", encoding="utf-8")
+    zh_md.write_text(f"# 标题\n### 当前五出口同语义计分板\n{SCOREBOARD_README_START}\n旧\n{SCOREBOARD_README_END}\n尾\n", encoding="utf-8")
+    res = sync_readme_scoreboard_blocks(csv_file, [en_md, zh_md])
+    assert len(res["updated"]) == 2
+    assert "**2 complete calls**" in en_md.read_text(encoding="utf-8")
+    assert "Footer" in en_md.read_text(encoding="utf-8")
+    assert "**2 项完整调用**" in zh_md.read_text(encoding="utf-8")
+    assert "尾" in zh_md.read_text(encoding="utf-8")
+
+
+def test_xdg_default_output_root_and_runs_latest_symlink(tmp_path, monkeypatch):
+    import os
+    from intent_bench.output import output_root
+    from intent_bench.request import RunRequest
+    from intent_bench.service import execute_local
+
+    xdg_state = tmp_path / "xdg-state"
+    xdg_cfg = tmp_path / "xdg-cfg"
+    monkeypatch.delenv("INTENT_BENCH_OUTPUT_ROOT", raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", str(xdg_state))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_cfg))
+
+    root = output_root()
+    assert root == (xdg_state / "intent-bench").absolute()
+
+    req = RunRequest(
+        "examples/custom.py:bench",
+        ("mutable",),
+        Environment(name="local", device="cpu"),
+        Measurement(enabled=False),
+    )
+    out1 = execute_local(req)
+    out2 = execute_local(req)
+
+    assert out1.directory != out2.directory
+    assert out1.directory.parent == root / "runs"
+    assert out2.directory.parent == root / "runs"
+    assert (out1.directory / "results.json").is_file()
+    assert (out2.directory / "results.json").is_file()
+    latest = root / "latest"
+    assert latest.is_symlink()
+    assert os.readlink(latest) == f"runs/{out2.directory.name}"
+    assert len(read(latest)) == 1
+

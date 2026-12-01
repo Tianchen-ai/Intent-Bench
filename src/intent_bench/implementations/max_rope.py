@@ -10,7 +10,7 @@ from ..model import PreparedCall
 
 def prepare(arguments, environment):
     import torch
-    from ..corpus.cpu.baselines.mojo.source import prepare_source, scalar, view
+    from ..references.modular_mojo.source import prepare_source, scalar, view
     query, key, cosine, sine = arguments
     if environment.device != "cpu":
         raise ValueError("MAX CPU RoPE requires device=cpu")

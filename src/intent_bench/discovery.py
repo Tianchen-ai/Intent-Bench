@@ -1,5 +1,4 @@
 """The discovery surface shared by the terminal and Agent tools."""
-from .catalog import catalog
 
 
 def list_workloads():
@@ -37,10 +36,6 @@ def describe_implementation(name):
         if spec is not None:
             return {'name': name, 'kind': 'intent-v2', 'target': target, 'device_kind': spec.device_kind,
                     'description': spec.description or f'IntentDSL V2 exit {target} ({spec.device_kind}).'}
-    if name.startswith('intent:'):
-        target = name.partition(':')[2]
-        return {'name': name, 'kind': 'intent', 'target': target,
-                'description': f'Intent compiled for {target}; choose the execution environment separately.'}
     if name.startswith('reference:'):
         return {'name': name, 'kind': 'reference',
                 'description': 'Numerical reference on another execution stack; not a same-device performance baseline.'}

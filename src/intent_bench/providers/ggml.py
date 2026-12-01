@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import partial
 
-from compilerinfra_bench import ProviderClaim, ReferenceProvider, attach_device_call
+from compilerinfra_bench import ProviderClaim, ReferenceProvider, SemanticTier, attach_device_call
 
 from ._common import program_claim
 
@@ -71,7 +71,21 @@ PROVIDER = ReferenceProvider(
         program_claim("relu", "ggml", ("cpu",), "GGML ReLU with native FP16 input and output conversions"),
         program_claim("softmax", "ggml", ("cpu",), "GGML native softmax with FP16 input and output conversion"),
         program_claim("transpose", "ggml", ("cpu",), "GGML materialized transposed view"),
-        program_claim("layer_norm", "ggml", ("cpu",), "GGML norm with FP32 gain and bias"),
+        program_claim(
+            "layer_norm",
+            "ggml",
+            ("cpu",),
+            "GGML norm with FP32 gain and bias",
+            semantic_tiers=(
+                SemanticTier(
+                    tier="welford",
+                    implementation="ggml",
+                    device_kinds=("cpu",),
+                    scoreboard_primary=False,
+                    note="Centered variance; author program explicitly specifies raw moments E[x^2]-E[x]^2",
+                ),
+            ),
+        ),
         program_claim(
             "gated_delta",
             "ggml",

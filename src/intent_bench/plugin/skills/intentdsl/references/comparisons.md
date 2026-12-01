@@ -11,7 +11,7 @@ Call `run_benchmark` with:
 ```json
 {
   "workload": "softmax",
-  "implementations": ["intent:triton", "intent:cutile", "triton"],
+  "implementations": ["intent-v2:triton", "intent-v2:cutile", "triton"],
   "baseline": "triton",
   "environment": "local-gpu",
   "cases": ["64x1024-float16"]
@@ -21,7 +21,7 @@ Call `run_benchmark` with:
 The equivalent CLI is:
 
 ```sh
-intent-bench run softmax --impl intent:triton,intent:cutile,triton \
+intent-bench run softmax --impl intent-v2:triton,intent-v2:cutile,triton \
   --baseline triton --env local-gpu --case 64x1024-float16
 ```
 
@@ -64,7 +64,7 @@ GPU waits for host submission. Graph timing event nodes exclude graph submission
 
 Use `list_environments` to find names, devices and interpreter/toolchain paths.
 Profiles live under `~/.config/intent-bench/environments/` (or
-`INTENT_BENCH_ENVIRONMENTS`). A local or SSH profile is independent of the selected
-Intent target. Native workers time inside their target process. Ordinary remote
-Python runs need dependencies and custom imported modules in that interpreter.
+`INTENT_BENCH_ENVIRONMENTS`). Run `intent-bench` in-place on the target machine;
+native library bindings (`cnnl`, `ggml`) execute in-process via `ctypes`, and the
+device layer serializes timing via `/tmp/compilerinfra-<device>.lock`.
 The CLI accepts an explicit profile JSON path as well as a saved name.

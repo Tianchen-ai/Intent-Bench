@@ -11,10 +11,10 @@ from typing import Any, Sequence
 import numpy as np
 from compilerinfra_bench import (
     collect_device_provenance,
+    collect_provenance,
     compare_latency,
     device_window,
     evaluate_outputs,
-    evaluate_provenance,
     execute_timed_stages,
     find_device_adapter,
     fp64_execution,
@@ -26,12 +26,7 @@ from compilerinfra_bench import (
 )
 
 from .model import Case, DeviceBusy, Environment, Implementation, Measurement, Result, Workload
-from .output import output_root
 from .trees import clone
-
-
-def _lock_dir(env: Environment | None = None):
-    return output_root(env.output_root if env is not None else None) / "work" / "locks"
 
 
 def _loaded_sdk_provenance() -> dict[str, Any] | None:
@@ -41,33 +36,6 @@ def _loaded_sdk_provenance() -> dict[str, Any] | None:
         return sdk_provenance()
     except Exception:
         return None
-
-
-def _expected_provenance(env: Environment) -> dict[str, Any] | None:
-    exp: dict[str, Any] = {}
-    ci_opts = env.options.get("compilerinfra")
-    if isinstance(ci_opts, dict) and isinstance(ci_opts.get("expected_provenance"), dict):
-        exp.update(ci_opts["expected_provenance"])
-    if isinstance(env.options.get("expected_provenance"), dict):
-        exp.update(env.options["expected_provenance"])
-    return exp or None
-
-
-def apply_provenance_verdict(row: Result) -> None:
-    prov = row.metadata.get("provenance")
-    if not isinstance(prov, dict) or prov.get("passed", True):
-        return
-    mismatches = prov.get("mismatches") or []
-    row.metadata["provenance_mismatch"] = mismatches
-    summary = str(prov.get("summary") or "provenance_mismatch")
-    if row.status in {"passed", "unchecked"}:
-        row.status = "provenance_mismatch"
-        row.error = summary
-    elif row.error:
-        if summary not in row.error:
-            row.error = f"[{summary}] {row.error}"
-    else:
-        row.error = summary
 
 
 def _record_provenance(row: Result, call: Any, env: Environment, *, error: BaseException | None = None) -> None:
@@ -84,14 +52,11 @@ def _record_provenance(row: Result, call: Any, env: Environment, *, error: BaseE
         dev_prov = collect_device_provenance(target_device)
     except Exception:
         dev_prov = {}
-    report = evaluate_provenance(
+    row.metadata["provenance"] = collect_provenance(
         call_prov,
         sdk_provenance=_loaded_sdk_provenance(),
         device_provenance=dev_prov,
-        expected=_expected_provenance(env),
     )
-    row.metadata["provenance"] = report.to_dict()
-    apply_provenance_verdict(row)
 
 
 def execute_dual_oracle(
@@ -108,7 +73,10 @@ def execute_dual_oracle(
             reference_call = workload.oracle.prepare(case, clone(inputs), env)
             if reference_call.compile:
                 reference_call.compile()
-            with device_window(reference_call.device, lock_dir=_lock_dir(env), busy_error=DeviceBusy):
+            with device_window(
+                reference_call.device,
+                busy_error=DeviceBusy,
+            ):
                 reset_call(reference_call)
                 reference_call.launch()
                 synchronize_call(reference_call)
@@ -128,7 +96,10 @@ def execute_dual_oracle(
                 fp64_call = workload.oracle.prepare(case, promoted_inputs, target_env)
                 if fp64_call.compile:
                     fp64_call.compile()
-                with device_window(fp64_call.device, lock_dir=_lock_dir(target_env), busy_error=DeviceBusy):
+                with device_window(
+                    fp64_call.device,
+                    busy_error=DeviceBusy,
+                ):
                     reset_call(fp64_call)
                     fp64_call.launch()
                     synchronize_call(fp64_call)
@@ -371,7 +342,6 @@ def _benchmark_impl(
                 with execute_timed_stages(
                     call,
                     settings,
-                    lock_dir=_lock_dir(env),
                     busy_error=DeviceBusy,
                     on_stage=_on_stage,
                 ) as (timed_stages, samples, method_name):
@@ -469,16 +439,7 @@ def _benchmark_impl(
                     }[row.correctness]
                     _record_provenance(row, call, env)
                     if call.tuning_report is not None:
-                        selection = call.tuning_report()
-                        row.metadata["selection"] = selection
-                        if (row.status == "passed" or row.metadata.get("oracle_capture")) and row.samples_ms:
-                            if selection.get("runtime_identity", {}).get("row_selection"):
-                                from uuid import uuid4
-                                from compilerinfra.performance import timed_receipt
-
-                                row.metadata["measurement_receipt"] = timed_receipt(
-                                    uuid4().hex, selection, row.samples_ms
-                                )
+                        row.metadata["selection"] = call.tuning_report()
                     if call.compiler_observations is not None:
                         row.stage = "observation"
                         row.metadata["compiler_observations"] = [
@@ -582,6 +543,7 @@ def assign_speedups(rows, baseline):
             row.baseline_ms = anchor.median_ms
             row.speedup = anchor.median_ms / row.median_ms
             if all(math.isfinite(x) and x > 0 for group in (row.samples_ms, anchor.samples_ms) for x in group):
-                comparison = compare_latency([(row.samples_ms, anchor.samples_ms)])
+                floor_us = max(r.metadata.get("timer_floor_us", 0.0) for r in (row, anchor))
+                comparison = compare_latency([(row.samples_ms, anchor.samples_ms)], resolution=floor_us / 1000)
                 if comparison is not None:
                     row.latency_comparison = asdict(comparison)

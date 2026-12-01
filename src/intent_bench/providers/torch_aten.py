@@ -7,7 +7,7 @@ from functools import partial
 from compilerinfra_bench import ProviderClaim, ReferenceProvider, SemanticTier, attach_device_call, map_leaves
 
 from ..model import EnvironmentUnavailable, PreparedCall
-from ._common import group7_claim, prepare_oracle_pytorch, program_claim, side_entry_claim
+from ._common import group7_claim, prepare_oracle_pytorch, program_claim
 
 _ALL_GROUP7 = (
     "sliding_window_attention",
@@ -198,7 +198,9 @@ def _prepare_elementwise_torch(name: str, case, inputs, env):
     def run():
         state["output"] = torch.softmax(t, dim=-1) if name == "softmax" else torch.relu(t)
 
-    return PreparedCall(run, lambda: state["output"], device=device, scopes=("prepared_call", "host_call"))
+    return attach_device_call(
+        PreparedCall(run, lambda: state["output"], device=device, scopes=("prepared_call", "host_call"))
+    )
 
 
 def _prepare_weighted_rms_torch(case, data, env):
@@ -215,7 +217,7 @@ def _prepare_weighted_rms_torch(case, data, env):
     def launch():
         state["out"] = F.rms_norm(x, (x.size(-1),), w, eps)
 
-    return PreparedCall(launch, lambda: state["out"], device=env.device)
+    return attach_device_call(PreparedCall(launch, lambda: state["out"], device=env.device))
 
 
 def _prepare_advanced_torch(name: str, case, args, env):
@@ -234,12 +236,72 @@ def _prepare_advanced_torch(name: str, case, args, env):
 def _prepare_aten_native_corpus(operation: str, case, data, env):
     from ..implementations.aten_cpu import prepare
 
-    return prepare(operation, data.arguments, env)
+    args = getattr(data, "arguments", data)
+    return prepare(operation, args, env)
+
+
+def _prepare_layer_norm_backward_cpu(case, data, env):
+    from ..implementations.aten_cpu import prepare
+
+    args = getattr(data, "arguments", data)
+    call = prepare("layer_norm_backward", args, env)
+    call.tolerance = (None, None, None)
+    return call
+
+
+def _prepare_layer_norm_backward_device(case, data, env):
+    import torch
+
+    device = env.device
+    if device.startswith("mlu:"):
+        import torch_mlu  # noqa: F401
+    elif not device.startswith("cuda"):
+        raise EnvironmentUnavailable("the native accelerator implementation requires a CUDA or MLU device")
+    args = getattr(data, "arguments", data)
+    x, dy, weight, mean, inv, scale = args
+    if scale != 1 / x.shape[1]:
+        raise ValueError("ATen requires inverse_features to match the input")
+    x, dy, weight, mean, inv = (t.to(device) for t in (x, dy, weight, mean, inv))
+    mean, inv = mean.reshape(-1, 1), inv.reshape(-1, 1)
+    gain = torch.empty_like(weight, dtype=torch.float32)
+    bias = torch.zeros_like(gain)
+    outputs = (torch.empty_like(x), torch.empty_like(gain), torch.empty_like(gain))
+    wide_x, wide_dy, wide_dx = (torch.empty_like(x, dtype=torch.float32) for _ in range(3))
+
+    def launch():
+        gain.copy_(weight)
+        wide_x.copy_(x)
+        wide_dy.copy_(dy)
+        torch.ops.aten.native_layer_norm_backward.out(
+            wide_dy,
+            wide_x,
+            [x.shape[1]],
+            mean,
+            inv,
+            gain,
+            bias,
+            [True, True, True],
+            out0=wide_dx,
+            out1=outputs[1],
+            out2=outputs[2],
+        )
+        outputs[0].copy_(wide_dx)
+
+    return attach_device_call(
+        PreparedCall(
+            launch,
+            lambda: outputs,
+            device=device,
+            tolerance=(None, None, None),
+            owners=(x, dy, weight, mean, inv, gain, bias, outputs, wide_x, wide_dy, wide_dx),
+            metadata={"library": "ATen native_layer_norm_backward, FP32 computation and all BF16 conversions timed"},
+        )
+    )
 
 
 def _prepare_aten_row(name: str, cpu_mode: str, case, data, env):
     import torch
-    from ..corpus.cpu.baselines.pytorch import cpu_runtime
+    from ..references import pytorch_cpu as cpu_runtime
     from ..references import aten_rows
 
     device = env.device
@@ -251,6 +313,8 @@ def _prepare_aten_row(name: str, cpu_mode: str, case, data, env):
         device = "cpu" if cpu else "cuda:0"
     if (device == "cpu") != cpu:
         raise EnvironmentUnavailable(f"reference does not target {device}")
+    if cpu:
+        torch.set_num_threads(env.threads)
     if device.startswith("mlu:"):
         import torch_mlu  # noqa: F401
 
@@ -299,10 +363,11 @@ def _prepare_aten_row(name: str, cpu_mode: str, case, data, env):
 
 def _prepare_flash_cpu_backward(case, data, env):
     import torch
-    from ..sides.attention_inputs import natural_lse
+    from ..workloads.attention import natural_lse
 
     if env.device not in ("cpu", "auto"):
         raise EnvironmentUnavailable("ATen CPU flash backward requires CPU input")
+    torch.set_num_threads(env.threads)
     args = getattr(data, "arguments", data)
     tensors_cpu = tuple(
         x.to("cpu") if isinstance(x, torch.Tensor) else torch.as_tensor(x, device="cpu")
@@ -404,7 +469,8 @@ _SEMANTIC_TIERS_BY_TAG: dict[tuple[str, str], tuple[SemanticTier, ...]] = {
             tier="sdpa",
             implementation="aten:sdpa",
             device_kinds=("cpu",),
-            scoreboard_primary=False,
+            compiler_options={"reference_numerics": "aten_cpu_sdpa"},
+            scoreboard_primary=True,
             note="ATen _scaled_dot_product_flash_attention_for_cpu_backward with natural-log LSE (per-block scaled fused backward)",
         ),
     ),
@@ -427,6 +493,83 @@ _SEMANTIC_TIERS_BY_TAG: dict[tuple[str, str], tuple[SemanticTier, ...]] = {
             note="Native BF16 AMX batched GEMM under explicit allow_subnormal_ftz variant",
         ),
     ),
+    ("group7/retention_recurrence", "torch"): (
+        SemanticTier(
+            tier="parallel_decay",
+            implementation="torch",
+            device_kinds=("cpu", "cuda", "mlu"),
+            scoreboard_primary=False,
+            note="Parallel decay-matrix expansion; violates author I.ordered step-by-step FP32 state overflow",
+        ),
+    ),
+    ("group7/retention_recurrence", "aten:cpu"): (
+        SemanticTier(
+            tier="parallel_decay",
+            implementation="aten:cpu",
+            device_kinds=("cpu",),
+            scoreboard_primary=False,
+            note="Parallel decay-matrix expansion; violates author I.ordered step-by-step FP32 state overflow",
+        ),
+    ),
+    ("group7/attention_unscaled_max", "torch"): (
+        SemanticTier(
+            tier="sdpa",
+            implementation="torch",
+            device_kinds=("cpu",),
+            compiler_options={
+                "variant": "attention_unscaled_max_approximate_exp",
+                "reference_numerics": "aten_cpu_sdpa",
+            },
+            scoreboard_primary=True,
+            note="PyTorch CPU SDPA under explicit approximate weight exp variant",
+        ),
+    ),
+    ("program/layer_norm", "torch"): (
+        SemanticTier(
+            tier="welford",
+            implementation="torch",
+            device_kinds=("cpu", "cuda", "mlu"),
+            scoreboard_primary=False,
+            note="Centered Welford variance; author program explicitly specifies raw moments E[x^2]-E[x]^2",
+        ),
+    ),
+    ("program/layer_norm", "aten:cpu"): (
+        SemanticTier(
+            tier="welford",
+            implementation="aten:cpu",
+            device_kinds=("cpu",),
+            scoreboard_primary=False,
+            note="Centered Welford variance; author program explicitly specifies raw moments E[x^2]-E[x]^2",
+        ),
+    ),
+    ("program/softmax", "torch"): (
+        SemanticTier(
+            tier="approximate_div",
+            implementation="torch",
+            device_kinds=("mlu",),
+            compiler_options={"variant": "softmax_approximate_div"},
+            scoreboard_primary=True,
+            note="torch_mlu softmax dispatches to CNNL cnnlSoftmaxForward_v2 (measured max error 2.72 ULP, non-RN)",
+        ),
+    ),
+    ("program/softmax", "aten:source"): (
+        SemanticTier(
+            tier="default",
+            implementation="aten:source",
+            device_kinds=("mlu",),
+            scoreboard_primary=True,
+            note="Explicit FP32 exp and strict RN division composition matching author contract on MLU",
+        ),
+    ),
+    ("softmax", "aten:source"): (
+        SemanticTier(
+            tier="default",
+            implementation="aten:source",
+            device_kinds=("mlu",),
+            scoreboard_primary=True,
+            note="Explicit FP32 exp and strict RN division composition matching author contract on MLU",
+        ),
+    ),
 }
 
 
@@ -437,6 +580,7 @@ def _tiers(tag: str, impl: str) -> tuple[SemanticTier, ...]:
 PROVIDER = ReferenceProvider(
     name="torch_aten",
     description="PyTorch eager, libtorch/ATen native, and SDPA reference implementations.",
+    category="eager",
     implementation_descriptions={
         "torch": "Independent PyTorch implementation.",
         "aten:cpu": "Native libtorch/ATen CPU operations; outputs bound in advance and timed without Python submission.",
@@ -464,7 +608,7 @@ PROVIDER = ReferenceProvider(
             group7_claim(
                 name,
                 "torch",
-                ("cpu", "cuda", "mlu"),
+                ("cpu", "cuda") if name == "triangular_solve" else ("cpu", "cuda", "mlu"),
                 semantic_tiers=_tiers("group7/" + name, "torch"),
             )
             for name in _ALL_GROUP7
@@ -480,7 +624,13 @@ PROVIDER = ReferenceProvider(
         ),
         # Installed author programs (program/*)
         *(
-            program_claim(name, "torch", ("cpu", "cuda", "mlu"), desc)
+            program_claim(
+                name,
+                "torch",
+                ("cpu", "cuda") if name == "cholesky" else ("cpu", "cuda", "mlu"),
+                desc,
+                semantic_tiers=_tiers("program/" + name, "torch"),
+            )
             for name, desc in _PROGRAM_TORCH
         ),
         *(
@@ -499,6 +649,7 @@ PROVIDER = ReferenceProvider(
                 "aten:source",
                 ("cpu", "cuda", "mlu"),
                 "ATen composition at the author rounding points",
+                semantic_tiers=_tiers("program/" + name, "aten:source"),
             )
             for name in _PROGRAM_ATEN_SOURCE
         ),
@@ -569,53 +720,41 @@ PROVIDER = ReferenceProvider(
             device_kinds=("cpu",),
             prepare=_prepare_flash_cpu_backward,
             semantic_tiers=_tiers("corpus/triton/flash_attention_backward", "aten:sdpa"),
+            category="library",
         ),
-        # Native libtorch/ATen CPU bindings on structured corpus workloads
+        # Native libtorch/ATen CPU & accelerator bindings on migrated domain workloads
+        ProviderClaim(
+            tag="corpus/mojo/qkv_projection",
+            implementation="aten:cpu",
+            device_kinds=("cpu",),
+            prepare=partial(_prepare_aten_native_corpus, "qkv_projection"),
+            description="Native ATen CPU operations on original inputs, including required preparation",
+        ),
+        ProviderClaim(
+            tag="corpus/mojo/layer_norm_backward",
+            implementation="aten:cpu",
+            device_kinds=("cpu",),
+            prepare=_prepare_layer_norm_backward_cpu,
+        ),
+        ProviderClaim(
+            tag="corpus/mojo/layer_norm_backward",
+            implementation="aten:accelerator",
+            device_kinds=("cuda", "mlu"),
+            prepare=_prepare_layer_norm_backward_device,
+        ),
         *(
             ProviderClaim(
-                tag="corpus/mojo/" + kernel,
-                implementation="aten:cpu",
-                device_kinds=("cpu",),
-                prepare=partial(_prepare_aten_native_corpus, operation),
-                description="Native ATen CPU operations on original inputs, including required preparation and final state",
+                tag=tag,
+                implementation="torch",
+                device_kinds=("cpu", "cuda", "mlu"),
+                prepare=partial(_prepare_aten_row, tag, "source"),
             )
-            for kernel, operation in _CORPUS_ATEN_NATIVE.items()
-        ),
-        # Side-workload ATen bindings
-        side_entry_claim(
-            "corpus/mojo/varlen_causal_conv1d",
-            "mojo",
-            "aten:cpu",
-            ("cpu",),
-            "intent_bench.sides.mojo_varlen_causal_conv1d_source:prepare_native",
-        ),
-        side_entry_claim(
-            "corpus/mojo/varlen_causal_conv1d",
-            "mojo",
-            "aten:grouped_conv",
-            ("cpu",),
-            "intent_bench.sides.mojo_varlen_causal_conv1d_source:prepare_grouped",
-        ),
-        side_entry_claim(
-            "corpus/mojo/layer_norm_backward",
-            "mojo",
-            "aten:cpu",
-            ("cpu",),
-            "intent_bench.sides.mojo_layer_norm_backward_source:native_cpu",
-        ),
-        side_entry_claim(
-            "corpus/mojo/layer_norm_backward",
-            "mojo",
-            "aten:accelerator",
-            ("cuda", "mlu"),
-            "intent_bench.sides.mojo_layer_norm_backward_source:native_device",
-        ),
-        side_entry_claim(
-            "corpus/mojo/attention_backward",
-            "mojo",
-            "aten:cpu",
-            ("cpu",),
-            "intent_bench.sides.mojo_attention_backward_source:prepare_native",
+            for tag in (
+                "corpus/triton/flaggems_histogram",
+                "corpus/mojo/qkv_projection",
+                "corpus/mojo/rotary_embedding_equivalent_index",
+                "corpus/mojo/selective_state_scan",
+            )
         ),
     ),
 )

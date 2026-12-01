@@ -60,6 +60,13 @@ SPECS = {
             )
         ],
     ),
+    "q4_k_projection": domain_spec(
+        workload_id="corpus/weft/q4_k_projection",
+        v2_symbol="q4_projection",
+        family="quantization",
+        oracle="intent_bench.workloads.weft:q4_projection_reference",
+        cases=lambda: [Case("N4096-K4096-Q4_K-f32-1core", dict(n=4096, k=4096))],
+    ),
 }
 
 
@@ -117,6 +124,22 @@ def _inputs(name, case, seed):
             torch.from_numpy(scales),
             torch.from_numpy(qz.view(np.int32)),
         )
+
+    if name == "q4_k_projection":
+        import random
+        import struct
+
+        rng_py = random.Random(seed)
+        n, k = p["n"], p["k"]
+        g = k // 256
+        packed = bytearray(rng_py.randbytes(n * g * 144))
+        for offset in range(0, len(packed), 144):
+            struct.pack_into(
+                "<ee", packed, offset, rng_py.uniform(0.001, 0.004), rng_py.uniform(0.002, 0.008)
+            )
+        weights = np.frombuffer(packed, dtype="uint8").copy().reshape(n, g, 144)
+        act = np.array([rng_py.uniform(-1.0, 1.0) for _ in range(k)], dtype="float32").reshape(g, 256)
+        return (torch.from_numpy(weights), torch.from_numpy(act))
 
     raise KeyError(name)
 
@@ -227,6 +250,15 @@ def _oracle(name, case, data):
         w_f16 = ((w_u4 - z_u4).astype(np.float32) * scales_np[:, None, :].astype(np.float32)).astype(np.float16)
         w_mat = torch.from_numpy(w_f16.reshape(k, n)).to(x_t.device)
         return (x_t.float() @ w_mat.float()).to(torch.float16)
+
+    if name == "q4_k_projection":
+        from .weft import q4_projection_reference
+
+        weights, act = data
+        w_np = weights.detach().cpu().numpy() if hasattr(weights, "detach") else weights
+        a_np = act.detach().cpu().numpy() if hasattr(act, "detach") else act
+        res = q4_projection_reference(w_np, a_np, fp64=is_fp64)
+        return torch.from_numpy(res)
 
     raise KeyError(name)
 

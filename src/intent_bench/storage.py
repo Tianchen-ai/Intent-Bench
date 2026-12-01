@@ -7,12 +7,16 @@ from dataclasses import fields
 import numpy as np
 
 
+def byte_storage(tensor):
+    if hasattr(tensor, "untyped_storage"):
+        return tensor.untyped_storage()
+    return tensor.storage().untyped()
+
+
 def record_types():
     from compilerinfra_bench import ProbeSpec, ToleranceOverride
-    from .sides.norm_inputs import Arguments
-    from .structured import InputBundle, KernelSymbol
-    return {kind.__name__: kind for kind in
-            (InputBundle, KernelSymbol, ToleranceOverride, ProbeSpec, Arguments)}
+
+    return {kind.__name__: kind for kind in (ToleranceOverride, ProbeSpec)}
 
 
 def numpy_dtype(name):
@@ -67,27 +71,26 @@ def write_tree(value, directory):
         elif (torch := sys.modules.get("torch")) is not None and isinstance(item, torch.Tensor):
             if item.layout != torch.strided or item.is_conj() or item.is_neg():
                 raise NotImplementedError("oracle transport requires ordinary strided tensor storage")
-            if hasattr(item, "untyped_storage"):
-                backing = item.untyped_storage()
-                nbytes = backing.nbytes()
-                ptr = backing.data_ptr()
-                raw = torch.empty(0, dtype=torch.uint8, device=item.device).set_(
-                    backing, 0, (nbytes,), (1,)
-                ).cpu().numpy()
-            else:
-                byte_storage = item.storage()._untyped()
-                nbytes = byte_storage.size()
-                ptr = byte_storage.data_ptr()
-                raw = torch.ByteTensor(byte_storage.cpu()).numpy()
+            backing = byte_storage(item)
+            nbytes = backing.nbytes()
+            ptr = backing.data_ptr()
+            raw = torch.empty(0, dtype=torch.uint8, device=item.device).set_(
+                backing, 0, (nbytes,), (1,)
+            ).cpu().numpy()
             result.update(kind="torch", storage=storage(
                 ("torch", str(item.device), ptr, nbytes), raw),
                 dtype=str(item.dtype).removeprefix("torch."), shape=tuple(item.shape),
                 strides=tuple(s * item.element_size() for s in item.stride()),
                 offset=item.storage_offset() * item.element_size())
-        elif (module := sys.modules.get("intent.examples.programs.inputs")) is not None and isinstance(item, module.Array):
+        elif type(item).__name__ == "ProgramInput" and hasattr(item, "data") and hasattr(item, "dtype"):
             if item.data is None:
                 raise ValueError("oracle transport requires actual array contents")
-            result.update(kind="intent_array", dtype=item.dtype, data=encode(item.data))
+            result.update(
+                kind="intent_array",
+                dtype=item.dtype,
+                shape=list(item.shape),
+                data=encode(item.data),
+            )
         elif isinstance(item, (list, tuple)):
             result.update(kind="tuple" if isinstance(item, tuple) else "list", items=[encode(v) for v in item])
         elif isinstance(item, dict):
@@ -146,9 +149,10 @@ def read_tree(directory, *, tensor_device="cpu", host_arrays=False):
                 result = tensors[key].view(dtype).as_strided(tuple(item["shape"]),
                     tuple(s // width for s in item["strides"]), item["offset"] // width)
         elif kind == "intent_array":
-            from intent.examples.programs.inputs import Array
+            from .workloads.author_inputs import ProgramInput
             data = decode(item["data"])
-            result = Array(data, item["dtype"], data.shape)
+            shape = tuple(item.get("shape", data.shape))
+            result = ProgramInput(np.asarray(data, dtype=np.uint8).reshape(-1).copy(), item["dtype"], shape)
         elif kind in {"list", "tuple"}:
             result = [decode(v) for v in item["items"]]
             if kind == "tuple":

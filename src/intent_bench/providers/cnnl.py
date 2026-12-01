@@ -4,12 +4,42 @@ from __future__ import annotations
 
 from functools import partial
 
-from compilerinfra_bench import ProviderClaim, ReferenceProvider, cnrt_timer
+from compilerinfra_bench import ProviderClaim, ReferenceProvider, SemanticTier, cnrt_timer
 
 from ..model import EnvironmentUnavailable, PreparedCall
 from ._common import program_claim
 
 _MLU_NAMES = ("relu", "gelu", "softmax", "matmul", "layer_norm")
+
+_SOFTMAX_NOTE = (
+    "CNNL cnnlSoftmaxForward_v2 is non-RN (measured max error 2.72 ULP); "
+    "paired with explicit fastmath<arcp,afn> normalization division (u10 exp, IEEE subnormals)"
+)
+
+_PROGRAM_SOFTMAX_TIERS = (
+    SemanticTier(
+        tier="approximate_div",
+        implementation="cnnl",
+        device_kinds=("mlu",),
+        compiler_options={"variant": "softmax_approximate_div"},
+        scoreboard_primary=True,
+        note=_SOFTMAX_NOTE,
+    ),
+)
+
+_ROW_SOFTMAX_TIERS = (
+    SemanticTier(
+        tier="approximate_div",
+        implementation="cnnl",
+        device_kinds=("mlu",),
+        compiler_options={
+            "variant": "softmax_approximate_div",
+            "variant_f32": "softmax_f32_approximate_div",
+        },
+        scoreboard_primary=True,
+        note=_SOFTMAX_NOTE,
+    ),
+)
 
 
 def _prepare_row_cnnl(name: str, case, inputs, env):
@@ -51,13 +81,20 @@ PROVIDER = ReferenceProvider(
     implementation_descriptions={"cnnl": "Native CNNL implementation on MLU."},
     claims=(
         program_claim("relu", "cnnl", ("mlu",), "CNNL ReLU"),
-        program_claim("softmax", "cnnl", ("mlu",), "CNNL softmax"),
+        program_claim(
+            "softmax",
+            "cnnl",
+            ("mlu",),
+            "CNNL softmax",
+            semantic_tiers=_PROGRAM_SOFTMAX_TIERS,
+        ),
         program_claim("gemm", "cnnl", ("mlu",), "CNNL matmul"),
         ProviderClaim(
             tag="softmax",
             implementation="cnnl",
             device_kinds=("mlu",),
             prepare=partial(_prepare_row_cnnl, "softmax"),
+            semantic_tiers=_ROW_SOFTMAX_TIERS,
         ),
         ProviderClaim(
             tag="weighted_rms_norm",

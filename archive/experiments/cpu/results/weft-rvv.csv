@@ -1,7 +1,0 @@
-kernel,case,generated_p50_ms,source_p50_ms,ratio,status,note
-i8_gemv_bias,M1-N4096-K4096-i8-i32-IME1-1core,211.337486,962.081430,0.219667,pass,K1/X60 CPU3 VLEN256 IME1；i8×i8→i32+bias，同次两侧对精确整数 reference；完整 native 调用含内部分配与 packing，外部输出分配不计时；64 MiB eviction，10 次中位数。
-i8_gemm_bias,M128-N4096-K4096-i8-i32-IME1-1core,2697.545445,31386.807789,0.085945,pass,K1/X60 CPU3 VLEN256 IME1；i8×i8→i32+bias，同次两侧对精确整数 reference；完整 native 调用含内部分配与 packing，外部输出分配不计时；64 MiB eviction，10 次中位数。
-causal_attention_f32,B8-S128-D32-f32-1core,2.230451,109.355732,0.020396,pass,单核 RVV；独立 Weft 同算法 source；完整 native invocation 含内部 workspace、状态与任务完成；不含外部输出分配。
-causal_linear_attention_f32,B8-S128-D32-f32-1core,0.904824,1.905609,0.474822,pass,单核 RVV；独立 Weft 同算法 source；完整 native invocation 含内部 workspace、状态与任务完成；不含外部输出分配。
-q4_k_projection,N4096-K4096-Q4_K-f32-1core,5.317184,5.102213,1.042133,pass,单核；generated RVV / source RVV；完整 native invocation 含 Q8_K 量化及内部 workspace 分配/释放；同算法、相同 cold-cache，10 次中位数。
-q4_k_projection_ime,N4096-K4096-Q4_K-f32-IME1-1core,14.636841,14.286839,1.024498,pass,单核；generated RVV/IME1 合法实现选优 / source RVV；完整 native invocation 含 Q8_K 量化及内部 workspace 分配/释放；同算法、相同 cold-cache，10 次中位数。

@@ -116,3 +116,39 @@ def test_default_output_is_latency_and_optional_single_throughput():
     assert "128 GB/s" in table([row])
     warm = {**row, "metadata": {"cache_policy": "warm"}}
     assert {r["change"] for r in compare([row], [warm])} == {"added", "removed"}
+
+
+def test_cpu_worker_sets_threads_and_affinity_before_runtime_imports(tmp_path):
+    import json
+    import os
+    import subprocess
+    import sys
+
+    allowed = sorted(os.sched_getaffinity(0))
+    chosen = allowed[: min(2, len(allowed))]
+    req_path = tmp_path / "request.json"
+    req_path.write_text(
+        json.dumps(
+            {
+                "environment": {"device": "cpu", "threads": len(chosen), "cpus": chosen},
+            }
+        )
+    )
+    probe = (
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "from intent_bench.worker import bootstrap_worker_process\n"
+        "raw = json.loads(Path(sys.argv[1]).read_text())\n"
+        "bootstrap_worker_process(raw)\n"
+        "assert 'torch' not in sys.modules and 'numpy' not in sys.modules\n"
+        "print(json.dumps({'omp': os.environ.get('OMP_NUM_THREADS'), "
+        "'mkl': os.environ.get('MKL_NUM_THREADS'), "
+        "'openblas': os.environ.get('OPENBLAS_NUM_THREADS'), "
+        "'affinity': sorted(os.sched_getaffinity(0))}))\n"
+    )
+    out = subprocess.check_output([sys.executable, "-c", probe, str(req_path)], text=True)
+    parsed = json.loads(out.strip())
+    assert parsed["omp"] == str(len(chosen))
+    assert parsed["mkl"] == str(len(chosen))
+    assert parsed["openblas"] == str(len(chosen))
+    assert parsed["affinity"] == chosen

@@ -40,16 +40,12 @@ def load_environment(name=None, **overrides):
         values["intent_root"] = Path(values["intent_root"]).expanduser()
     if values.get("output_root"):
         values["output_root"] = Path(values["output_root"]).expanduser()
-    if values.get("transport") not in (None,"local","ssh"):
-        raise ValueError("environment transport must be local or ssh")
     host = values.get("host") or options.get("host")
-    if host and values.get("transport") is None:
-        values["transport"] = "ssh"
-        values["host"] = host
-    if values.get("transport") == "ssh" and not host:
-        raise ValueError("SSH environment requires a host alias")
-    if values.get("transport") == "local" and host:
-        raise ValueError("local environment must not specify an SSH host")
+    if values.get("transport") not in (None, "local") or host or values.get("remote_output_root"):
+        raise ValueError(
+            "SSH remote environments have been removed; install Intent and Intent-Bench on the target machine "
+            "and run intent-bench in-place"
+        )
     return Environment(**values)
 
 

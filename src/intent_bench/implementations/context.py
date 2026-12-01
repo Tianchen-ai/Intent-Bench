@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, TypeAlias
 
 if TYPE_CHECKING:
     import torch
-    from intent import CompileOptions
 
 
 TensorTree: TypeAlias = "torch.Tensor | tuple[TensorTree, ...]"
@@ -31,7 +30,7 @@ class Context:
     provider: str
     compiler_timeout_seconds: int = 15
     tuning_config: Path | None = None
-    compile_options: CompileOptions | None = None
+    compile_options: object | None = None
     intent_root: Path | None = None
     kernels: list = field(default_factory=list)
     prepared_calls: list = field(default_factory=list)
@@ -41,14 +40,6 @@ class Context:
     @property
     def artifacts(self):
         return [str(artifact.cache_directory) for kernel in self.kernels for artifact in kernel.artifacts]
-
-    def compile(self, definition, *, constexprs=None):
-        from intent_bench.implementations.intent import make_kernel
-        kernel = make_kernel(definition, self.environment, self.provider,
-                             constexprs=constexprs, tuning_config=self.tuning_config,
-                             options=self.compile_options)
-        self.kernels.append(kernel)
-        return kernel
 
 
 class ComparisonUnavailable(RuntimeError):

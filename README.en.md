@@ -1,26 +1,28 @@
 # IntentDSL Bench
 
-Bench 0.3.0 compares the dispersion of complete calls. For IntentDSL 2.1.0, 244 matched calls were faster, 85 tied and 7 were slower across five exits. [Scoreboard](https://github.com/Tianchen-ai/Intent/blob/main/doc/plan/v0.6-semantics.md)
+<!-- SCOREBOARD-INLINE:START -->The five-exit same-semantics scoreboard covers **367** full calls (**348** matched on the same device: **200 faster, 126 tied, 22 slower**, plus **19** without a same-semantics device reference, benchmarked against the fastest mature same-device implementation). [Measurements and hardware](https://github.com/Tianchen-ai/Intent/blob/main/doc/scoreboard.en.md)<!-- SCOREBOARD-INLINE:END -->
 
 Independent operator correctness and performance comparisons. [中文](README.md) · [Attribution](THIRD_PARTY.md)
 
 Intent owns local JIT, target discovery, compilation, ABI binding and execution.
-Bench owns inputs, implementations, oracles, measurement and SSH transport.
-V2 programs live in the installed `intentdsl.examples` package. `intent:*` selects the historical V1 implementation.
+Bench runs **in-place** on the target machine, owning inputs, implementations (including in-process `ctypes` native bindings), oracles and measurement.
+Author programs live in the `Intent` repository under `examples/<domain>/` (loaded via `INTENT_ROOT` or `--intent-root`).
 
-## Use
+## In-place installation and execution
 
-`Intent-Bench` depends on `compilerinfra-bench` from the public `Tianchen-ai/compilerinfra` repository so numerical verdicts and artifact permission metadata stay synchronized with the `CompilerInfra` SDK without any private assets.
+`Intent-Bench` depends on `compilerinfra-bench` from the public `Tianchen-ai/compilerinfra` repository. All compilation, numerical verification and timing execute locally on the target machine (cross-machine `scp`/`npy`/Base64 `WorkerSession` dispatch has been removed).
 
-When `compilerinfra`, `Intent` and `Intent-Bench` are cloned side by side as in the [IntentDSL source installation](https://github.com/Tianchen-ai/Intent#build-from-source), install `../compilerinfra/bench` first:
+### GPU / CPU hosts
+
+When `compilerinfra`, `Intent` and `Intent-Bench` are cloned side by side on the target machine:
 
 ```sh
-python -m pip install ../compilerinfra/bench
+python -m pip install ../compilerinfra/python ../compilerinfra/bench
 python -m pip install -e .
-export INTENT_BENCH_OUTPUT_ROOT="$PWD/output"
+export INTENT_ROOT="$PWD/../Intent"
 intent-bench describe softmax
-intent-bench run softmax --env examples/environments/gpu.json --output-root "$PWD/output" --case 64x1024-float16 --impl intent-v2:triton,triton --baseline triton --check-only
-intent-bench run softmax --env examples/environments/gpu.json --output-root "$PWD/output" --case 64x1024-float16 --impl intent-v2:triton,triton --baseline triton
+intent-bench run softmax --env examples/environments/gpu.json --case 64x1024-float16 --impl intent-v2:triton,triton --baseline triton --check-only
+intent-bench run softmax --env examples/environments/gpu.json --case 64x1024-float16 --impl intent-v2:triton,triton --baseline triton
 ```
 
 For a standalone checkout without `../compilerinfra`, install `compilerinfra-bench` directly from the public Git subdirectory:
@@ -30,7 +32,40 @@ python -m pip install "compilerinfra-bench @ git+https://github.com/Tianchen-ai/
 python -m pip install -e .
 ```
 
-Alternatively set output_root in ~/.config/intent-bench/config.json. Implementations
+### MLU370 hosts (source build and in-place run)
+
+Before prebuilt wheels are published, build the `compilerinfra` SDK and `Intent` from source on an MLU370 host with Cambricon NeuWare (`/usr/local/neuware`) and `torch_mlu`, install the Python packages, and run `intent-bench` in-place:
+
+```sh
+# 1. Build and install CompilerInfra CMake SDK and Python packages
+cmake -S compilerinfra -B build/compilerinfra -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$PWD/.prefix"
+cmake --build build/compilerinfra && cmake --install build/compilerinfra
+python -m pip install ./compilerinfra/python ./compilerinfra/bench
+
+# 2. Build Intent native compiler and install Python package
+cmake -S Intent -B build/intent -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH="$PWD/.prefix" \
+  -DCMAKE_INSTALL_PREFIX="$PWD/.prefix"
+cmake --build build/intent && cmake --install build/intent
+python -m pip install -e ./Intent/frontend/python
+
+# 3. Install Intent-Bench and run a BANG C workload in-place on MLU370
+python -m pip install -e ./Intent-Bench
+export NEUWARE_HOME="${NEUWARE_HOME:-/usr/local/neuware}"
+export INTENT_ROOT="$PWD/Intent"
+intent-bench run softmax \
+  --env ./Intent-Bench/examples/environments/mlu.json \
+  --compiler "$PWD/.prefix/bin/intent-compile" \
+  --case 64x1024-float16 \
+  --impl intent-v2:bangc,cnnl \
+  --baseline cnnl \
+  --option '{"compilerinfra":{"semantic_tier":"approximate_div"}}'
+```
+
+The output root defaults to the XDG state path (`${XDG_STATE_HOME:-~/.local/state}/intent-bench`) and can be overridden via `INTENT_BENCH_OUTPUT_ROOT`, `--output-root` or `output_root` in `~/.config/intent-bench/config.json`. Implementations
 are explicit. A baseline must be selected and is independent of the numerical oracle.
 Both Intent GPU backends can share one native baseline. Torch and framework wrappers
 are used only when selected.
@@ -48,45 +83,32 @@ When compiled outputs differ from a reference implementation, follow three steps
 2. **Run Bench's numerical verdict**: run `intent-bench run <workload> --env <env> --impl <impl> --check-only` to evaluate hard checks (exact integers/indices, NaN/Inf positions and signs, sentinel guards), RMS-scaled `assert_close`, and Dynamo `same()` k-factor RMSE / 10x max-error bounds relative to FP64.
 3. **Classify by verdict**: differences within the verdict are permitted under the contract; differences outside the verdict (or any hard-check failure) are bug candidates—follow `first_failure` and `next_action` in `metadata.numerical_verdict`.
 
-## Execution and output
+## Execution, device locks and output
 
-Copy a template from `examples/environments/` to the configuration directory or to the ignored `local-config/` directory and pass its path to `--env`.
+Copy a template from `examples/environments/{gpu,cpu,mlu}.json` to `~/.config/intent-bench/environments/` or pass its path directly to `--env`.
 
-Profiles in ~/.config/intent-bench/environments select transport, host, python, device,
-threads and toolchain paths. SSH profiles also require remote_output_root. The selected
-Python must already contain Bench, Intent when selected, and provider dependencies.
-The worker executes ordinary local JIT on that host. It never substitutes controller-side
-generation or deployment. Explicit compiler paths belong to the execution host.
-intent_root verifies an installed editable checkout without modifying imports.
-CPU cpus selects the execution set; threads is a budget; Intent discovers ISA/VLEN.
-MLU uses device=mlu:0 and NeuWare paths in options.
+Profiles select local Python, device, threads and toolchain paths on the target machine (connect via SSH externally when working on a remote machine, then run `intent-bench` in-place). Native library bindings (`cnnl`, `ggml`) load shared libraries in-process via `ctypes` (cached under `${XDG_CACHE_HOME:-~/.cache}/intent-bench/native/`) without `.npy` or Base64 subprocess serialization.
+CPU `cpus` selects the allowed core set; `threads` is a budget; Intent discovers ISA/VLEN locally.
+MLU uses `device="mlu:0"` and NeuWare paths in `options`.
 
-CLI, Python API, MCP and suites share RunRequest and the execution service. Requests have
-timeouts and preserve failure stages/logs. Overlapping device ownership reports skipped_busy.
-Check external device/process load before accepting performance measurements.
+CLI, Python API, MCP and suites share `RunRequest` and the local execution service. Requests have timeouts and preserve failure stages/logs. The `compilerinfra-bench` device layer automatically acquires canonical locks at `/tmp/compilerinfra-<device>.lock` (`/tmp/compilerinfra-cpu.lock`, `/tmp/compilerinfra-cuda-0.lock`, `/tmp/compilerinfra-mlu-0.lock`, etc.) during device windows to serialize concurrent invocations on the same hardware.
 
-Use `--oracle-env local-cpu` when the execution host lacks the registered oracle's
-dependencies. Intent still compiles and executes locally on the selected target.
-Bench transfers actual inputs, initial state and outputs, preserving dtype, strides
-and shared storage. The oracle environment runs the original oracle and checker;
-it does not recreate inputs from a seed or supply a cross-device timing baseline.
-Python's `RunRequest.oracle_environment` and the MCP parameter use the same service.
-
-For a remote target, pass its environment file and an oracle environment to `run --check-only`.
+Use `--oracle-env` when the active interpreter lacks an oracle's optional dependencies and another local Python environment on the machine provides them.
 
 ```text
-output/
-  latest/<environment>/<workload>/
-  daily/YYYY-MM-DD/<environment>/
+${XDG_STATE_HOME:-~/.local/state}/intent-bench/
+  runs/<YYYYMMDD-HHMMSS-env-workload-id>/
+  latest -> runs/<newest-run-id>
   experiments/<experiment>/<run>/
-  cache/<environment>/
   build/
   work/
+
+${XDG_CACHE_HOME:-~/.cache}/intent-bench/
+  <environment>/
+  native/
 ```
 
-A new failure replaces the previous latest result. Shared compile caches remain separate.
-The service controls provider caches and temporary paths, and removes worker staging after
-result retrieval. Historical archive contents are never replaced with current results.
+Each default invocation writes to a fresh `runs/<id>/` directory and atomically updates the `latest` symlink without deleting previous runs. Shared compile caches remain separate, and temporary worker staging is cleaned up after completion.
 
 ## Measurement
 
@@ -124,17 +146,19 @@ and allocates; compile builds; launch includes all required kernels. See
 [mutable CPU](examples/custom.py) and [GPU composition](examples/custom_softmax.py) examples.
 Run the Python callable example with `intent-bench run examples/custom.py:bench --impl mine --scope host_call`.
 
-When extending the suite, query registration locations and exit joins via `compilerinfra-agent` and follow the four single-point growth rules (full specification in [compilerinfra doc/bench.md](https://github.com/Tianchen-ai/compilerinfra/blob/main/doc/bench.md); numerical verdict entry above and in [docs/numerics.md](docs/numerics.md)):
+When extending the suite, run the `compilerinfra-dev` entry path to inspect registered units, available devices, same-device references and ready-to-run `reproduce` commands, and follow the single-point growth rules (full specification in [compilerinfra doc/bench.md](https://github.com/Tianchen-ai/compilerinfra/blob/main/doc/bench.md); numerical verdict entry above and in [docs/numerics.md](docs/numerics.md)):
 
 ```sh
-compilerinfra-agent --workspace ../compilerinfra/projects/intentdsl bench-list '{"exit": "triton"}'
-compilerinfra-agent --workspace ../compilerinfra/projects/intentdsl bench-describe <workload>
+compilerinfra-dev --workspace ../compilerinfra/projects/intentdsl layout
+compilerinfra-dev --workspace ../compilerinfra/projects/intentdsl doctor
+compilerinfra-dev --workspace ../compilerinfra/projects/intentdsl bench-list '{"exit": "triton"}'
+compilerinfra-dev --workspace ../compilerinfra/projects/intentdsl bench-describe softmax
 ```
 
 - **New exit**: edit only `exits/<exit>/` in the product repository (declaring `device_kind`).
 - **New device**: edit only `compilerinfra/bench/compilerinfra_bench/devices/<kind>.py` in the skeleton.
-- **New reference implementation**: edit only `src/intent_bench/providers/<lib>.py` in this repository.
-- **New workload**: export the author program from `intentdsl.examples`, and edit only `src/intent_bench/workloads/<domain>.py` in this repository (no batch-named files such as `group8`).
+- **New reference implementation**: register a `ReferenceProvider` in `src/intent_bench/providers/<lib>.py`, and place licensed upstream reference sources with their `LICENSE` under `src/intent_bench/references/<upstream>/`.
+- **New workload**: place the author program under `examples/<domain>/` in the product repository, and edit only `src/intent_bench/workloads/<domain>.py` in this repository (no batch-named files such as `group8`).
 
 ## Experiments and plugins
 

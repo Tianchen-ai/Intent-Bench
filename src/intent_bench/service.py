@@ -26,8 +26,6 @@ def run(request: RunRequest):
     return dispatch_request(request)
 
 def execute_local(request):
-    from .loading import load_workload
-    from .engine import benchmark
     with run_output(request.environment, request.workload, request.output) as directory:
         try:
             if request.environment.cpus is not None:
@@ -36,6 +34,12 @@ def execute_local(request):
                 if not selected or not selected.issubset(os.sched_getaffinity(0)):
                     raise ValueError("requested CPUs must be a nonempty subset of this worker's allowed CPU set")
                 os.sched_setaffinity(0, selected)
+            if request.environment.device in {"cpu", "auto"}:
+                import sys
+                if (torch_mod := sys.modules.get("torch")) is not None and request.environment.threads >= 1:
+                    torch_mod.set_num_threads(request.environment.threads)
+            from .loading import load_workload
+            from .engine import benchmark
             if request.kind == "program":
                 from .mainline import check_program
                 rows = [check_program(request)]

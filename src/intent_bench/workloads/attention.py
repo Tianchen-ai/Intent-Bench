@@ -16,6 +16,10 @@ from ._domain_common import (
 )
 
 
+def natural_lse(q, k, v, out, grad, log2_lse, scale):
+    return q, k, v, out, grad, log2_lse / math.log2(math.e), scale
+
+
 SPECS = {
     "sliding_window_attention": domain_spec(
         workload_id="group7/sliding_window_attention",
@@ -63,6 +67,29 @@ SPECS = {
                 dict(batch=2, seq=512, heads=8, head_dim=64),
             )
         ],
+    ),
+    "grouped_flash_decode": domain_spec(
+        workload_id="corpus/cutile/grouped_flash_decode",
+        family="streaming",
+        default_baseline="cutile",
+        oracle="intent_bench.references.aten_rows:grouped_split_decode",
+        cases=lambda: [Case("B8-QH32-KVH8-S8192-D128-bf16", {"profile": "original"})],
+    ),
+    "paged_mla_decode_partials": domain_spec(
+        workload_id="corpus/mojo/paged_mla_decode_partials",
+        family="streaming",
+        oracle="intent_bench.references.aten_rows:paged_split_decode",
+        cases=lambda: [
+            Case("B8-HQ128-HK1-K8192-C512-R64-page16-split8-f16-8cores-host", {"profile": "original"})
+        ],
+    ),
+    "flash_attention_backward": domain_spec(
+        workload_id="corpus/triton/flash_attention_backward",
+        v2_args=natural_lse,
+        family="backward",
+        default_baseline="triton",
+        oracle="intent_bench.workloads.attention:_oracle",
+        cases=lambda: [Case("B2-H16-S2048-D128-fp16-causal", {"profile": "original"})],
     ),
 }
 
@@ -132,6 +159,30 @@ def _inputs(name, case, seed):
             torch.from_numpy(gamma),
             1.0 / math.sqrt(d),
         )
+    if name == "grouped_flash_decode":
+        q = bf16_tensor(rng, (8, 32, 1, 128), 1.0)
+        k = bf16_tensor(rng, (8, 8, 8192, 128), 1.0)
+        v = bf16_tensor(rng, (8, 8, 8192, 128), 1.0)
+        return (q, k, v, 128**-0.5)
+    if name == "paged_mla_decode_partials":
+        q = f16_tensor(rng, (8, 128, 512), 1.0)
+        qr = f16_tensor(rng, (8, 128, 64), 1.0)
+        k = f16_tensor(rng, (4096, 16, 1, 512), 1.0)
+        kr = f16_tensor(rng, (4096, 16, 1, 64), 1.0)
+        offsets = torch.arange(0, 4097, 512, dtype=torch.int32)
+        pages = torch.arange(4096, dtype=torch.int32)
+        lengths = torch.full((8,), 8192, dtype=torch.int32)
+        return (q, qr, k, kr, offsets, pages, lengths, 576**-0.5)
+    if name == "flash_attention_backward":
+        from ..references.pytorch_cpu import causal_attention_with_log2_lse
+
+        q = f16_tensor(rng, (2, 16, 2048, 128), 0.5)
+        k = f16_tensor(rng, (2, 16, 2048, 128), 0.5)
+        v = f16_tensor(rng, (2, 16, 2048, 128), 0.5)
+        dy = f16_tensor(rng, (2, 16, 2048, 128), 0.05)
+        scale = q.shape[-1] ** -0.5
+        output, logs = causal_attention_with_log2_lse(q.float(), k.float(), v.float(), scale)
+        return (q, k, v, output.to(q.dtype), dy, logs, scale)
     raise KeyError(name)
 
 
@@ -187,6 +238,23 @@ def _oracle(name, case, data):
         from ..references.aten_rows import ordered_retention
 
         return ordered_retention(*data)
+
+    if name == "grouped_flash_decode":
+        from ..references.aten_rows import grouped_split_decode
+
+        return grouped_split_decode(*data)
+
+    if name == "paged_mla_decode_partials":
+        from ..references.aten_rows import paged_split_decode
+
+        return paged_split_decode(*data)
+
+    if name == "flash_attention_backward":
+        from ..references.pytorch_cpu import prepare_attention_backward
+
+        q, k, v, _, dy, _, scale = data
+        _, _, gradients = prepare_attention_backward(q, k, v, dy, scale)
+        return gradients()
 
     raise KeyError(name)
 

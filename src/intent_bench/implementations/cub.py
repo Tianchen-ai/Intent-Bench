@@ -13,7 +13,7 @@ from ..output import output_root
 
 @cache
 def library(compiler, architecture, root):
-    from ..corpus._common.measurement import PipelineStageError
+    from ..source_support import PipelineStageError
     if compiler is None:
         compiler = shutil.which("nvcc")
         if compiler is None:
@@ -51,7 +51,7 @@ def library(compiler, architecture, root):
 
 def histogram(samples, environment):
     import torch
-    from ..corpus._common.measurement import report_stage
+    from ..source_support import report_stage
     if samples.device.type != "cuda" or samples.dtype != torch.float32 or not samples.is_contiguous():
         raise ValueError("CUB histogram requires contiguous CUDA float32 samples")
     major, minor = torch.cuda.get_device_capability(samples.device)

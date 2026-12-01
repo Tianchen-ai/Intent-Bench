@@ -27,8 +27,8 @@ def run_suite(args,environment,measurement,implementations,*,oracle_environment=
     if args.jobs != 1:
         raise ValueError("suite requests use serial device ownership; --jobs must be 1")
     providers = _build_suites(environment)[args.suite]
-    prefixes = ("intent:", "intent-v2:")
-    target_names = {prefix + p for prefix in prefixes for p in providers}
+    prefixes = ("intent-v2",)
+    target_names = {prefix + ":" + p for prefix in prefixes for p in providers}
     selected = [entry.metadata for entry in workloads().values()
                 if any(t in entry.metadata["implementations"] for t in target_names)]
     root = destination(environment,"suites/"+args.suite,args.output)

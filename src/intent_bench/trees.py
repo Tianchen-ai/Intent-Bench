@@ -5,6 +5,8 @@ import copy
 from dataclasses import fields, is_dataclass
 import numpy as np
 
+from .storage import byte_storage
+
 
 def clone(value, memo=None):
     memo = {} if memo is None else memo
@@ -66,7 +68,7 @@ def to_device(value, device):
                 return tensors[id(item)]
             if item.layout != torch.strided or item.is_conj() or item.is_neg():
                 raise NotImplementedError("input transfer requires ordinary strided tensor storage")
-            storage = item.untyped_storage()
+            storage = byte_storage(item)
             key = (str(item.device), storage.data_ptr(), storage.nbytes())
             if key not in allocations:
                 raw = torch.empty(0, dtype=torch.uint8, device=item.device).set_(

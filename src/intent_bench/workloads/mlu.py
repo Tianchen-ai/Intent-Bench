@@ -15,7 +15,7 @@ def register(suite):
             factory="intent_bench.workloads.mlu:build",
             argument=name,
             tags=(wname,),
-            implementations=["intent:bangc"],
+            implementations=[],
             oracle=f"intent_bench.workloads.mlu:build({name}).oracle",
         )
 
@@ -43,7 +43,7 @@ def build(name):
             return np.maximum(a, 0).astype(out_dt)
         if name == "gelu":
             import torch
-            from ..corpus.cpu.baselines.pytorch.cpu_runtime import gelu
+            from ..references.pytorch_cpu import gelu
 
             return gelu(torch.from_numpy(arrays[0])).numpy()
         if name == "softmax":
@@ -55,48 +55,8 @@ def build(name):
         b = arrays[1] if is_f64 else arrays[1].astype("float32")
         return (a @ b).astype(out_dt)
 
-    def generated(case, arrays, env):
-        from ..loading import intent_environment
-
-        intent_environment(env)
-        import torch
-        from ..corpus import PROJECT_ROOT
-        from ..implementations.bangc import prepare_program
-        from ..implementations.context import Context
-
-        context = Context(env.compiler, PROJECT_ROOT, None, "bangc", environment=env)
-        x = torch.from_numpy(arrays[0])
-        if name in ("relu", "gelu"):
-            from intent.examples.kernels.activation.pointwise import gelu_tanh, relu_forward
-
-            program = context.compile(gelu_tanh if name == "gelu" else relu_forward)
-            arguments = (x,)
-        elif name == "softmax":
-            from intent.examples.kernels.normalization.softmax import stable_softmax_f16
-
-            program = context.compile(stable_softmax_f16)
-            arguments = (x,)
-        elif name == "matmul":
-            from intent.examples.kernels.contraction.gemm import Activation, gemm
-
-            program = context.compile(gemm, constexprs={"ACTIVATION": Activation.NONE})
-            arguments = (x, torch.from_numpy(arrays[1]))
-        else:
-            from intent.examples.kernels.normalization.layer_norm import layer_norm_f16
-
-            program = context.compile(layer_norm_f16)
-            arguments = (
-                x,
-                torch.ones(x.shape[-1], dtype=torch.float16),
-                torch.zeros(x.shape[-1], dtype=torch.float16),
-                1 / x.shape[-1],
-                1e-5,
-            )
-        return prepare_program(context, program, arguments)
-
     cases = [Case("small", {"rows": 16, "columns": 128}), Case("large", {"rows": 256, "columns": 1024})]
     if name == "gelu":
         cases.append(Case("8192x4096-fp16-tanh", {"rows": 8192, "columns": 4096}))
     impls = provider_implementations(wname)
-    impls["intent:bangc"] = Implementation("intent:bangc", generated)
     return Workload(wname, cases, inputs, impls, oracle=oracle, family="mlu/" + name)

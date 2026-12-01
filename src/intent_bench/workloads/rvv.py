@@ -21,7 +21,7 @@ def register(suite):
             factory="intent_bench.workloads.rvv:build",
             argument=name,
             tags=(wname,),
-            implementations=["intent:weft"],
+            implementations=[],
             oracle=(
                 "intent_bench.workloads.rvv:q8_reference"
                 if name == "q8_quantize"
@@ -63,38 +63,12 @@ def build(name):
     else:
         oracle = Implementation("dequantized_scalar_oracle", prepare_oracle)
 
-    def generated(case, data, env):
-        from ..implementations.weft_intent import prepare
-
-        if name == "gemm":
-            weights, activations = data
-            return prepare("intent.examples.kernels.contraction.gemm:linear_f32", (activations, weights), env)
-        if name == "rms_norm":
-            return prepare(
-                "intent.examples.kernels.normalization.rms_norm:rms_norm_f32",
-                (data[1], 1 / data[1].shape[-1], 1e-5),
-                env,
-            )
-        prefix = "intent.examples.kernels.quantization.quantized_projection:"
-        if name == "q8_quantize":
-            call = prepare(prefix + name, (data[1].reshape(-1, 256),), env)
-            result = call.result
-            call.result = lambda: result().reshape(-1)
-            return call
-        weights, activation = data
-        if name == "q4_projection":
-            args = (weights, activation.reshape(activation.shape[0], -1, 256))
-        else:
-            args = (weights[0], activation.reshape(-1, 292))
-        return prepare(prefix + name, args, env)
-
     def encode(case, data, env):
         from ..implementations.native_libraries import pack_q4
 
         return pack_q4(data, env, packed_activation=name == "q4_dot")
 
     impls = provider_implementations(wname)
-    impls["intent:weft"] = Implementation("intent:weft", generated)
     return Workload(
         wname,
         cases,

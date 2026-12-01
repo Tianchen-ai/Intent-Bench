@@ -3,9 +3,86 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import Sequence
+from typing import Any, Callable, Sequence
 
-from compilerinfra_bench import ProviderClaim, SemanticTier, attach_device_call
+from compilerinfra_bench import (
+    ProviderClaim,
+    SemanticTier,
+    attach_device_call,
+    map_leaves,
+    reset_call,
+    synchronize_call,
+)
+
+
+_MAX_INDUCTOR_FX_NODES = 1000
+
+
+def _bounded_inductor_backend(gm, example_inputs):
+    import warnings
+    from torch._inductor.compile_fx import compile_fx
+
+    node_count = len(gm.graph.nodes)
+    if node_count > _MAX_INDUCTOR_FX_NODES:
+        raise RuntimeError(
+            f"TorchDynamo unrolled {node_count} FX nodes (>{_MAX_INDUCTOR_FX_NODES} limit; "
+            "sequential Python loop lacks native Inductor loop lowering)"
+        )
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "error",
+            message=r".*does not support bfloat16 compilation natively, skipping.*",
+            category=UserWarning,
+        )
+        return compile_fx(gm, example_inputs)
+
+
+def compile_with_inductor(fn: Callable[..., Any], *, max_fx_nodes: int = 1000) -> Callable[..., Any]:
+    """Compile `fn` via TorchInductor, rejecting pathological sequential loop unrolling."""
+    import torch
+
+    if max_fx_nodes == _MAX_INDUCTOR_FX_NODES:
+        return torch.compile(fn, backend=_bounded_inductor_backend)
+
+    def _custom_bounded_backend(gm, example_inputs):
+        import warnings
+        from torch._inductor.compile_fx import compile_fx
+
+        node_count = len(gm.graph.nodes)
+        if node_count > max_fx_nodes:
+            raise RuntimeError(
+                f"TorchDynamo unrolled {node_count} FX nodes (>{max_fx_nodes} limit; "
+                "sequential Python loop lacks native Inductor loop lowering)"
+            )
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "error",
+                message=r".*does not support bfloat16 compilation natively, skipping.*",
+                category=UserWarning,
+            )
+            return compile_fx(gm, example_inputs)
+
+    return torch.compile(fn, backend=_custom_bounded_backend)
+
+
+def attach_inductor_warmup(call: Any) -> Any:
+    """Trigger TorchInductor compilation in `native_compile` outside the timing lock."""
+    warmed = False
+    prev_compile = call.compile
+
+    def _warmup_compile() -> None:
+        nonlocal warmed
+        if prev_compile is not None:
+            prev_compile()
+        if not warmed:
+            reset_call(call)
+            call.launch()
+            synchronize_call(call)
+            reset_call(call)
+            warmed = True
+
+    call.compile = _warmup_compile
+    return call
 
 
 def program_claim(
@@ -15,6 +92,7 @@ def program_claim(
     description: str,
     *,
     semantic_tiers: Sequence[SemanticTier] = (),
+    category: str | None = None,
 ) -> ProviderClaim:
     def _prepare(case, values, env):
         from ..workloads.programs import prepare_program_reference
@@ -34,31 +112,7 @@ def program_claim(
         prepare=_prepare,
         description=description,
         semantic_tiers=tuple(semantic_tiers),
-    )
-
-
-def side_entry_claim(
-    workload_name: str,
-    provider_target: str,
-    implementation: str,
-    device_kinds: tuple[str, ...],
-    entry: str,
-    *,
-    description: str = "",
-    semantic_tiers: Sequence[SemanticTier] = (),
-) -> ProviderClaim:
-    def _prepare(case, payload, env):
-        from ..side_workload import prepare_side_entry
-
-        return prepare_side_entry(workload_name, provider_target, implementation, entry, case, payload, env)
-
-    return ProviderClaim(
-        tag=workload_name,
-        implementation=implementation,
-        device_kinds=device_kinds,
-        prepare=_prepare,
-        description=description,
-        semantic_tiers=tuple(semantic_tiers),
+        category=category,
     )
 
 
@@ -73,9 +127,15 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
     from ..workloads.quantization import AWQ_SHIFTS, E2M1_TABLE
 
     device = resolve_backend_device(env, impl, tags=("group7/" + name,))
+    if device == "cpu":
+        torch.set_num_threads(env.threads)
     args = transfer_tensors(data, device)
     state: dict[str, object] = {}
     is_inductor = impl == "inductor"
+
+    def _finish(call):
+        call = attach_device_call(call)
+        return attach_inductor_warmup(call) if is_inductor else call
 
     if name == "sliding_window_attention":
         q, k, v, scale, window = args
@@ -84,18 +144,23 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
         k_idx = torch.arange(k.shape[2], device=device)[None, :]
         mask = (k_idx <= q_idx) & (k_idx > (q_idx - window))
 
-        def launch():
-            state["out"] = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=mask, scale=scale, enable_gqa=True
+        def eager_swa(q_in, k_in, v_in, m_in):
+            return F.scaled_dot_product_attention(
+                q_in, k_in, v_in, attn_mask=m_in, scale=scale, enable_gqa=True
             )
 
-        return attach_device_call(
+        fn = compile_with_inductor(eager_swa) if is_inductor else eager_swa
+
+        def launch():
+            state["out"] = fn(q, k, v, mask)
+
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
                 device=device,
                 owners=(args, mask),
-                metadata={"library": f"PyTorch SDPA ({device})"},
+                metadata={"library": f"PyTorch {'Inductor ' if is_inductor else ''}SDPA ({device})"},
             )
         )
 
@@ -111,36 +176,48 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
             bias = bias.to(q.dtype)
         bias4d = bias.unsqueeze(0).contiguous()
 
-        def launch():
-            state["out"] = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=bias4d, scale=scale, enable_gqa=True
+        def eager_alibi(q_in, k_in, v_in, b_in):
+            return F.scaled_dot_product_attention(
+                q_in, k_in, v_in, attn_mask=b_in, scale=scale, enable_gqa=True
             )
 
-        return attach_device_call(
+        fn = compile_with_inductor(eager_alibi) if is_inductor else eager_alibi
+
+        def launch():
+            state["out"] = fn(q, k, v, bias4d)
+
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
                 device=device,
                 owners=(args, bias4d),
-                metadata={"library": f"PyTorch SDPA ALiBi ({device})"},
+                metadata={"library": f"PyTorch {'Inductor ' if is_inductor else ''}SDPA ALiBi ({device})"},
             )
         )
 
     if name == "attention_unscaled_max":
         q, k, v, scale = args
 
-        def launch():
-            state["out"] = F.scaled_dot_product_attention(
-                q, k, v, is_causal=True, scale=scale, enable_gqa=True
+        def eager_unscaled(q_in, k_in, v_in):
+            return F.scaled_dot_product_attention(
+                q_in, k_in, v_in, is_causal=True, scale=scale, enable_gqa=True
             )
 
-        return attach_device_call(
+        fn = compile_with_inductor(eager_unscaled) if is_inductor else eager_unscaled
+
+        def launch():
+            state["out"] = fn(q, k, v)
+
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
                 device=device,
                 owners=args,
-                metadata={"library": f"PyTorch scaled_dot_product_attention ({device})"},
+                metadata={
+                    "library": f"PyTorch {'Inductor ' if is_inductor else ''}scaled_dot_product_attention ({device})"
+                },
             )
         )
 
@@ -168,12 +245,12 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
             final = torch.matmul(k_dec.transpose(-1, -2), vf)
             return out, final
 
-        fn = torch.compile(eager_retnet) if is_inductor else eager_retnet
+        fn = compile_with_inductor(eager_retnet) if is_inductor else eager_retnet
 
         def launch():
             state["out"] = fn(q, k, v, gamma)
 
-        return attach_device_call(
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
@@ -187,21 +264,31 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
 
     if name == "embedding_bag":
         table, indices, offsets = args
+        bags = case.parameters["bags"]
+        if offsets.shape[0] == bags + 1:
+            total_idx = int(offsets[-1].item())
+            indices_valid = indices[:total_idx] if total_idx < indices.shape[0] else indices
+            offsets_start = offsets[:-1]
+            include_last = False
+        else:
+            indices_valid = indices
+            offsets_start = offsets
+            include_last = True
 
         def eager_eb(tab, idx, off):
-            return F.embedding_bag(idx, tab, off, mode="mean", include_last_offset=True)
+            return F.embedding_bag(idx, tab, off, mode="mean", include_last_offset=include_last)
 
-        fn = torch.compile(eager_eb) if is_inductor else eager_eb
+        fn = compile_with_inductor(eager_eb) if is_inductor else eager_eb
 
         def launch():
-            state["out"] = fn(table, indices, offsets)
+            state["out"] = fn(table, indices_valid, offsets_start)
 
-        return attach_device_call(
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
                 device=device,
-                owners=args,
+                owners=(args, indices_valid, offsets_start),
                 metadata={
                     "library": f"PyTorch {'Inductor' if is_inductor else 'ATen'} embedding_bag ({device})"
                 },
@@ -215,12 +302,12 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
         def eager_ia(b_in, idx_in, s_in):
             return torch.index_add(b_in, 0, idx_in, s_in)
 
-        fn = torch.compile(eager_ia) if is_inductor else eager_ia
+        fn = compile_with_inductor(eager_ia) if is_inductor else eager_ia
 
         def launch():
             state["out"] = fn(base, indices_i64, src)
 
-        return attach_device_call(
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
@@ -235,17 +322,22 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
     if name == "topk_rows":
         (logits,) = args
 
-        def launch():
-            vals, idx = torch.topk(logits, 8, dim=-1, largest=True, sorted=True)
-            state["out"] = (vals, idx.to(torch.int32))
+        def eager_topk(x_in):
+            vals, idx = torch.topk(x_in, 8, dim=-1, largest=True, sorted=True)
+            return vals, idx.to(torch.int32)
 
-        return attach_device_call(
+        fn = compile_with_inductor(eager_topk) if is_inductor else eager_topk
+
+        def launch():
+            state["out"] = fn(logits)
+
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
                 device=device,
                 owners=args,
-                metadata={"library": f"PyTorch ATen topk ({device})"},
+                metadata={"library": f"PyTorch {'Inductor' if is_inductor else 'ATen'} topk ({device})"},
             )
         )
 
@@ -254,24 +346,31 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
         rows = keys.shape[0]
         zeros_col = torch.zeros((rows, 1), device=device, dtype=torch.int32)
 
-        def launch():
-            digits = torch.remainder(torch.div(keys, divisor, rounding_mode="floor"), 256)
+        def eager_radix(k_in, v_in, z_in):
+            digits = torch.remainder(torch.div(k_in, divisor, rounding_mode="floor"), 256)
             order = torch.argsort(digits, dim=-1, stable=True)
-            out_k = torch.gather(keys, 1, order)
-            out_v = torch.gather(values, 1, order)
+            out_k = torch.gather(k_in, 1, order)
+            out_v = torch.gather(v_in, 1, order)
             hist = torch.zeros((rows, 256), device=device, dtype=torch.int32)
-            ones = torch.ones_like(keys, dtype=torch.int32)
+            ones = torch.ones_like(k_in, dtype=torch.int32)
             hist.scatter_add_(1, digits.to(torch.int64), ones)
-            off = torch.cat((zeros_col, torch.cumsum(hist, dim=-1, dtype=torch.int32)), dim=-1)
-            state["out"] = (out_k, out_v, off)
+            off = torch.cat((z_in, torch.cumsum(hist, dim=-1, dtype=torch.int32)), dim=-1)
+            return out_k, out_v, off
 
-        return attach_device_call(
+        fn = compile_with_inductor(eager_radix) if is_inductor else eager_radix
+
+        def launch():
+            state["out"] = fn(keys, values, zeros_col)
+
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
                 device=device,
                 owners=(args, zeros_col),
-                metadata={"library": f"PyTorch ATen/CUB stable radix pass ({device})"},
+                metadata={
+                    "library": f"PyTorch {'Inductor' if is_inductor else 'ATen/CUB'} stable radix pass ({device})"
+                },
             )
         )
 
@@ -281,12 +380,12 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
         def eager_linear(a_in, b_in):
             return F.linear(a_in, b_in)
 
-        fn = torch.compile(eager_linear) if is_inductor else eager_linear
+        fn = compile_with_inductor(eager_linear) if is_inductor else eager_linear
 
         def launch():
             state["out"] = fn(lhs, rhs)
 
-        return attach_device_call(
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
@@ -301,16 +400,23 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
     if name == "triangular_solve":
         l, rhs = args
 
-        def launch():
-            state["out"] = torch.linalg.solve_triangular(l, rhs, upper=False)
+        def eager_trsm(l_in, b_in):
+            return torch.linalg.solve_triangular(l_in, b_in, upper=False)
 
-        return attach_device_call(
+        fn = compile_with_inductor(eager_trsm) if is_inductor else eager_trsm
+
+        def launch():
+            state["out"] = fn(l, rhs)
+
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
                 device=device,
                 owners=args,
-                metadata={"library": f"PyTorch ATen/LAPACK solve_triangular ({device})"},
+                metadata={
+                    "library": f"PyTorch {'Inductor' if is_inductor else 'ATen/LAPACK'} solve_triangular ({device})"
+                },
             )
         )
 
@@ -322,12 +428,12 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
         def eager_dw(x_in, w_in, b_in):
             return F.conv2d(x_in, w_in, b_in, stride=1, padding=1, groups=c)
 
-        fn = torch.compile(eager_dw) if is_inductor else eager_dw
+        fn = compile_with_inductor(eager_dw) if is_inductor else eager_dw
 
         def launch():
             state["out"] = fn(x, w4d, bias)
 
-        return attach_device_call(
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
@@ -370,12 +476,12 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
             x_q8 = torch.clamp(torch.round(x_in * inv), -128.0, 127.0) * ds
             return torch.mv(w.reshape(n, g * 256), x_q8.reshape(g * 256))
 
-        fn = torch.compile(eager_q6k) if is_inductor else eager_q6k
+        fn = compile_with_inductor(eager_q6k) if is_inductor else eager_q6k
 
         def launch():
             state["out"] = fn(records, x)
 
-        return attach_device_call(
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
@@ -410,12 +516,12 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
             bf = (lut[b_c] * sb_f.unsqueeze(1)).reshape(g * 32, n)
             return torch.matmul(af, bf)
 
-        fn = torch.compile(eager_mxfp4) if is_inductor else eager_mxfp4
+        fn = compile_with_inductor(eager_mxfp4) if is_inductor else eager_mxfp4
 
         def launch():
             state["out"] = fn(a, sa, b, sb)
 
-        return attach_device_call(
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
@@ -444,12 +550,12 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
             w_h = ((w_u4 - z_u4).to(torch.float16) * sc_h.unsqueeze(1)).reshape(k, n)
             return torch.matmul(x_h, w_h)
 
-        fn = torch.compile(eager_awq) if is_inductor else eager_awq
+        fn = compile_with_inductor(eager_awq) if is_inductor else eager_awq
 
         def launch():
             state["out"] = fn(x, qweight, scales, qzeros)
 
-        return attach_device_call(
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
@@ -471,12 +577,12 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
             (dx,) = torch.autograd.grad(loss, req, grad_outputs=g)
             return loss, dx
 
-        fn = torch.compile(eager_ce) if is_inductor else eager_ce
+        fn = compile_with_inductor(eager_ce) if is_inductor else eager_ce
 
         def launch():
             state["out"] = fn(logits, targets_i64, grad_loss)
 
-        return attach_device_call(
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
@@ -494,12 +600,12 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
             kl = F.kl_div(lp, p, reduction="none").sum(dim=-1)
             return lp, kl
 
-        fn = torch.compile(eager_lskl) if is_inductor else eager_lskl
+        fn = compile_with_inductor(eager_lskl) if is_inductor else eager_lskl
 
         def launch():
             state["out"] = fn(logits, target)
 
-        return attach_device_call(
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
@@ -518,12 +624,12 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
         def eager_ln(x_in, g_in, b_in):
             return F.layer_norm(x_in, norm_shape, g_in, b_in, eps)
 
-        fn = torch.compile(eager_ln) if is_inductor else eager_ln
+        fn = compile_with_inductor(eager_ln) if is_inductor else eager_ln
 
         def launch():
             state["out"] = fn(x, gain, offset)
 
-        return attach_device_call(
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
@@ -551,12 +657,12 @@ def prepare_pytorch_group7(name: str, impl: str, case, data, env):
             ko = torch.cat((k0 * cf - k1 * sf, k1 * cf + k0 * sf), dim=-1).to(torch.bfloat16)
             return qo, ko
 
-        fn = torch.compile(eager_qk) if is_inductor else eager_qk
+        fn = compile_with_inductor(eager_qk) if is_inductor else eager_qk
 
         def launch():
             state["out"] = fn(q, k, qw, kw, cos, sin)
 
-        return attach_device_call(
+        return _finish(
             PreparedCall(
                 launch,
                 lambda: state["out"],
@@ -578,6 +684,7 @@ def group7_claim(
     description: str = "",
     *,
     semantic_tiers: Sequence[SemanticTier] = (),
+    category: str | None = None,
 ) -> ProviderClaim:
     return ProviderClaim(
         tag="group7/" + name,
@@ -586,7 +693,73 @@ def group7_claim(
         prepare=partial(prepare_pytorch_group7, name, impl),
         description=description,
         semantic_tiers=tuple(semantic_tiers),
+        category=category,
     )
+
+
+def prepare_aten_row_inductor(name: str, case, data, env):
+    """Generic TorchInductor wrapper around `aten_rows.ROW_FUNCTIONS` and `cpu/histogram`."""
+    import torch
+
+    from ..references import pytorch_cpu as cpu_runtime
+    from ..exits import resolve_backend_device
+    from ..model import PreparedCall
+    from ..references import aten_rows
+
+    device = resolve_backend_device(env, "inductor", tags=(name,))
+    if device == "cpu":
+        torch.set_num_threads(env.threads)
+    if device.startswith("mlu:"):
+        import torch_mlu  # noqa: F401
+
+    if name == "cpu/histogram":
+        args = (data["indices"], case.parameters["columns"])
+        bins = int(case.parameters["columns"])
+        function = lambda keys: aten_rows.histogram(keys, bins).float()
+        args = (data["indices"],)
+    else:
+        args = getattr(data, "arguments", data)
+        spec = aten_rows.ROW_FUNCTIONS[name]
+        function = getattr(cpu_runtime, spec) if isinstance(spec, str) else spec
+
+    def move(x):
+        if isinstance(x, torch.Tensor):
+            return x.to(device)
+        if not hasattr(x, "shape"):
+            return x
+        if x.dtype.name == "bfloat16":
+            return torch.from_numpy(x.view("uint16")).view(torch.bfloat16).to(device)
+        return torch.as_tensor(x, device=device)
+
+    moved = tuple(move(x) for x in args)
+    tensor_mask = tuple(isinstance(x, torch.Tensor) for x in moved)
+    tensor_args = tuple(x for x, is_t in zip(moved, tensor_mask) if is_t)
+
+    def eager_tensors(*t_args):
+        it = iter(t_args)
+        full = tuple(next(it) if is_t else orig for orig, is_t in zip(moved, tensor_mask))
+        return function(*full)
+
+    compiled = compile_with_inductor(eager_tensors)
+    state: dict[str, Any] = {}
+
+    def run():
+        state["output"] = compiled(*tensor_args)
+
+    call = PreparedCall(
+        run,
+        lambda: state["output"],
+        device=device,
+        owners=moved,
+        metadata={
+            "library": f"PyTorch Inductor ({device})",
+            "catalog_workload": name,
+        },
+    )
+    call = attach_device_call(call)
+    if device.startswith("cuda"):
+        call.result = lambda: map_leaves(state["output"], lambda x: x.cpu())
+    return attach_inductor_warmup(call)
 
 
 def prepare_oracle_pytorch(impl: str, case, data, env, *, oracle, tags: Sequence[str] = ()):
@@ -597,6 +770,8 @@ def prepare_oracle_pytorch(impl: str, case, data, env, *, oracle, tags: Sequence
     from ..workloads._domain_common import transfer_tensors
 
     device = resolve_backend_device(env, impl, tags=tags)
+    if device == "cpu":
+        torch.set_num_threads(env.threads)
     args = transfer_tensors(data, device)
     is_inductor = impl == "inductor"
     tensor_mask = tuple(isinstance(x, torch.Tensor) for x in args)
@@ -607,13 +782,13 @@ def prepare_oracle_pytorch(impl: str, case, data, env, *, oracle, tags: Sequence
         full = tuple(next(it) if is_t else orig for orig, is_t in zip(args, tensor_mask))
         return oracle(case, full)
 
-    fn = torch.compile(eager_tensors) if is_inductor else eager_tensors
+    fn = compile_with_inductor(eager_tensors) if is_inductor else eager_tensors
     state: dict[str, object] = {}
 
     def launch():
         state["out"] = fn(*tensor_args)
 
-    return attach_device_call(
+    call = attach_device_call(
         PreparedCall(
             launch,
             lambda: state["out"],
@@ -624,3 +799,4 @@ def prepare_oracle_pytorch(impl: str, case, data, env, *, oracle, tags: Sequence
             },
         )
     )
+    return attach_inductor_warmup(call) if is_inductor else call

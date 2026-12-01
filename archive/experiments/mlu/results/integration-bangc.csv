@@ -1,3 +1,0 @@
-kernel,case,generated_p50_ms,source_p50_ms,ratio,status,note
-relu,8192x4096-fp16,1.954000,,,pass,MLU CNRT notifier timing; supplied tensor shapes and element strides specialize the compiled variant; original native source is a numerical reference; no cross-device latency ratio
-mamba_state_passing,B1-C8-H32-state8192-fp32,0.379000,,,pass,MLU CNRT notifier timing; supplied tensor shapes and element strides specialize the compiled variant; original native source is a numerical reference; no cross-device latency ratio

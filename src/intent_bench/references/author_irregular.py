@@ -1,10 +1,10 @@
 """Independent sparse, grouped and routing implementations for author inputs."""
 def prepare(name, implementation, arguments, environment):
     import torch
-    from ..corpus import PROJECT_ROOT
-    from ..corpus._common.loading import load_module
-    from ..corpus._common.measurement import functional_launch
-    from ..corpus.cpu.baselines.pytorch import cpu_runtime
+    from ..source_support import PACKAGE_ROOT as PROJECT_ROOT
+    from ..source_support import load_module
+    from ..source_support import functional_launch
+    from ..references import pytorch_cpu as cpu_runtime
 
     device = str(arguments[0].device)
     owners = arguments
@@ -17,7 +17,7 @@ def prepare(name, implementation, arguments, environment):
             return values.new_zeros(rows.numel()).index_add_(0, indices, values * vector[columns.long()])
         library = "ATen CSR gather and segmented sum"
     elif implementation == "aten:source" and name == "moe_alignment":
-        from intent.examples.kernels.routing.moe_align import BLOCK_SIZE, EXPERTS
+        from ..workloads.author_inputs import MOE_BLOCK_SIZE as BLOCK_SIZE, MOE_EXPERTS as EXPERTS
         run = lambda: cpu_runtime.moe_align_block_size(arguments[0], BLOCK_SIZE, EXPERTS)
         library = "ATen stable route ordering and block padding"
     elif implementation == "aten:source" and name == "ragged_gemm":
@@ -45,7 +45,7 @@ def prepare(name, implementation, arguments, environment):
         elif name == "causal_convolution":
             run = lambda: cpu_runtime.causal_conv1d(*arguments)
         elif name == "moe_alignment":
-            from intent.examples.kernels.routing.moe_align import BLOCK_SIZE, EXPERTS
+            from ..workloads.author_inputs import MOE_BLOCK_SIZE as BLOCK_SIZE, MOE_EXPERTS as EXPERTS
             run = lambda: tuple(value.to(device) for value in
                 cpu_runtime.moe_align_block_size(arguments[0].cpu(), BLOCK_SIZE, EXPERTS))
         elif name == "nonzero":
@@ -58,7 +58,7 @@ def prepare(name, implementation, arguments, environment):
         rows, columns = x.shape
         if columns % 32 or columns & (columns-1):
             raise NotImplementedError("Triton compaction requires power-of-two rows of at least 32 elements")
-        source = load_module(PROJECT_ROOT / "corpus/gpu/baselines/triton/triton-kernels/compaction/masked_compaction.py",
+        source = load_module(PROJECT_ROOT / "references/triton/kernels/compaction/masked_compaction.py",
                              "author_masked_compaction")
         indices = torch.arange(columns, dtype=torch.int32, device=device).expand(rows, -1).contiguous()
         shifts = torch.arange(32, dtype=torch.int64, device=device)
@@ -108,7 +108,7 @@ def prepare(name, implementation, arguments, environment):
             from ..implementations.context import Context
             from ..source_support import tilegym_source
             context = Context(environment.compiler, PROJECT_ROOT, None, "cutile", environment=environment)
-            source = tilegym_source(context, "corpus/gpu/baselines/cutile/tilegym/gemm/grouped/group_gemm.py",
+            source = tilegym_source(context, "references/tilegym/gemm/grouped/group_gemm.py",
                                    "author_grouped_gemm")
             def run():
                 source._cutile_autotune_group_gemm(torch.cuda.current_stream(x.device), a, b, c, False, x.device)
@@ -123,7 +123,7 @@ def prepare(name, implementation, arguments, environment):
             sizes = torch.tensor([size for item in a for size in (item.shape[0], columns, hidden)],
                                  dtype=torch.int32, device=device)
             strides = torch.tensor([hidden, hidden, columns]*groups, dtype=torch.int32, device=device)
-            runtime = load_module(PROJECT_ROOT / "corpus/gpu/baselines/triton/triton/gemm/grouped/08-grouped-gemm_runtime.py",
+            runtime = load_module(PROJECT_ROOT / "references/triton/gemm/grouped/08-grouped-gemm_runtime.py",
                                   "author_grouped_tma")
             kernel = runtime.load_grouped_gemm(tma=True).__globals__["grouped_matmul_tma_kernel"]
             sms = torch.cuda.get_device_properties(x.device).multi_processor_count
@@ -136,7 +136,7 @@ def prepare(name, implementation, arguments, environment):
             library = "Triton grouped-GEMM TMA tutorial, descriptor boundary checks"
             note += " Required weight transpose is included."
     elif name == "causal_convolution" and implementation == "triton":
-        source = load_module(PROJECT_ROOT / "corpus/gpu/baselines/triton/meta-applied-ai/convolution/causal_conv1d/causal_1d_conv.py",
+        source = load_module(PROJECT_ROOT / "references/meta-applied-ai/convolution/causal_conv1d/causal_1d_conv.py",
                              "author_causal_conv1d")
         x, weight, bias = arguments
         def run():
@@ -147,11 +147,11 @@ def prepare(name, implementation, arguments, environment):
         note = ("Source requires channel-last storage and FP32 operands to preserve the author's FP32 products; "
                 "widening, layout conversion and final FP16 materialization are included.")
     elif name == "moe_alignment" and implementation == "cutile":
-        from intent.examples.kernels.routing.moe_align import BLOCK_SIZE, EXPERTS
+        from ..workloads.author_inputs import MOE_BLOCK_SIZE as BLOCK_SIZE, MOE_EXPERTS as EXPERTS
         from ..implementations.context import Context
         from ..source_support import runtime_module
         context = Context(environment.compiler, PROJECT_ROOT, None, "cutile", environment=environment)
-        runtime = runtime_module(context, "corpus/gpu/baselines/cutile/tilegym/moe/fused/moe_runtime.py",
+        runtime = runtime_module(context, "references/tilegym/moe/fused/moe_runtime.py",
                                  "author_moe_runtime")
         run = lambda: runtime.align.moe_align_block_size(arguments[0], BLOCK_SIZE, EXPERTS)[:3]
         library = "NVIDIA TileGym MoE count/prefix/scatter/mark"

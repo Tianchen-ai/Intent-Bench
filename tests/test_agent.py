@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from intent_bench import agent
 from intent_bench.loading import load
-from intent_bench.corpus.agent_tritonbench.policy import validate_program
+from intent_bench.references.tritonbench.agent.policy import validate_program
 
 
 def test_generation_is_one_command_without_evaluation(tmp_path, monkeypatch):

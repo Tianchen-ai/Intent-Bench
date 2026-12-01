@@ -1,21 +1,46 @@
-"""One configured output root for results, workers and compiler caches."""
+"""Configured output root for runs, latest symlink and workers, plus XDG compile caches."""
 from contextlib import contextmanager
+from datetime import datetime
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
+
+
+def default_output_root() -> Path:
+    state_home = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(state_home).expanduser() if state_home else (Path.home() / ".local" / "state")
+    return base / "intent-bench"
+
+
+def default_cache_root() -> Path:
+    cache_home = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(cache_home).expanduser() if cache_home else (Path.home() / ".cache")
+    return base / "intent-bench"
+
+
+def cache_root(explicit=None) -> Path:
+    selected = explicit or os.environ.get("INTENT_BENCH_CACHE_ROOT")
+    if selected is None:
+        config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "intent-bench/config.json"
+        if config.is_file():
+            selected = json.loads(config.read_text()).get("cache_root")
+    if not selected:
+        selected = default_cache_root()
+    return Path(selected).expanduser().absolute()
 
 
 def output_root(explicit=None):
     selected = explicit or os.environ.get("INTENT_BENCH_OUTPUT_ROOT")
     if selected is None:
-        config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home()/".config"))/"intent-bench/config.json"
+        config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "intent-bench/config.json"
         if config.is_file():
             selected = json.loads(config.read_text()).get("output_root")
     if not selected:
-        raise ValueError("configure intent-bench output_root or set INTENT_BENCH_OUTPUT_ROOT")
+        selected = default_output_root()
     # Keep the configured spelling through symlinks. Expanding a storage mount
     # can exceed AF_UNIX's path limit in provider multiprocessing workers.
     return Path(selected).expanduser().absolute()
@@ -27,10 +52,74 @@ def component(value):
                     for p in str(value).split("/") if p not in {"", ".", ".."})
 
 
+def _slug(value) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_.-]+", "-", str(value)).strip("-._")
+    return (cleaned or "run")[:48]
+
+
+def update_latest_symlink(root: Path, run_dir: Path) -> Path:
+    """Atomically point `<root>/latest` at `run_dir` without deleting prior runs."""
+    root.mkdir(parents=True, exist_ok=True)
+    latest = root / "latest"
+    try:
+        target = run_dir.relative_to(root)
+    except ValueError:
+        target = run_dir
+    if latest.exists() and not latest.is_symlink() and latest.is_dir():
+        runs_dir = root / "runs"
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        preserved = runs_dir / f"legacy-latest-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+        latest.rename(preserved)
+    tmp_link = root / f".latest.{os.getpid()}.{secrets.token_hex(4)}"
+    os.symlink(target, tmp_link)
+    try:
+        os.replace(tmp_link, latest)
+    except BaseException:
+        tmp_link.unlink(missing_ok=True)
+        raise
+    return latest
+
+
+def allocate_run_dir(root: Path, environment, workload) -> Path:
+    runs_dir = root / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    env_tag = _slug(getattr(environment, "name", None) or getattr(environment, "device", "local"))
+    wl_tag = _slug(str(workload).split(":", 1)[0])
+    while True:
+        run_id = f"{stamp}-{env_tag}-{wl_tag}-{secrets.token_hex(3)}"
+        candidate = runs_dir / run_id
+        try:
+            candidate.mkdir(parents=False, exist_ok=False)
+            break
+        except FileExistsError:
+            continue
+    update_latest_symlink(root, candidate)
+    return candidate
+
+
 def destination(environment, workload, explicit=None):
     if explicit is not None:
         return Path(explicit).expanduser().absolute()
-    return output_root(environment.output_root)/"latest"/component(environment.name)/component(workload)
+    root = output_root(environment.output_root)
+    return allocate_run_dir(root, environment, workload)
+
+
+CPU_THREAD_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "INTENT_CPU_THREADS",
+)
+
+
+def cpu_thread_env_variables(device: str | None, threads: int | None) -> dict[str, str]:
+    if (device or "cpu") not in {"cpu", "auto"}:
+        return {}
+    count = str(max(1, int(threads or 1)))
+    return {name: count for name in CPU_THREAD_ENV_VARS}
 
 
 def toolchain_env_variables(environment) -> dict[str, str]:
@@ -58,8 +147,7 @@ def toolchain_env_variables(environment) -> dict[str, str]:
         if option in opts:
             for name in names:
                 variables[name] = str(opts[option])
-    if environment.device == "cpu":
-        variables["INTENT_CPU_THREADS"] = str(environment.threads)
+    variables.update(cpu_thread_env_variables(environment.device, environment.threads))
     return variables
 
 
@@ -103,9 +191,13 @@ def run_output(environment, workload, explicit=None, *, execution=True):
         if (directory/"artifacts").exists():
             shutil.rmtree(directory/"artifacts")
         if not execution:
-            yield directory
+            try:
+                yield directory
+            finally:
+                if explicit is None:
+                    update_latest_symlink(root, directory)
             return
-        cache = root/"cache"/component(environment.name)
+        cache = cache_root() / component(environment.name)
         if environment.options.get("fresh_compile_cache"):
             import tempfile
             cache.mkdir(parents=True, exist_ok=True)
@@ -127,6 +219,8 @@ def run_output(environment, workload, explicit=None, *, execution=True):
         try:
             yield directory
         finally:
+            if explicit is None:
+                update_latest_symlink(root, directory)
             tempfile.tempdir = prior_tempdir
             for key, value in previous.items():
                 if value is None:

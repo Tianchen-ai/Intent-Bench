@@ -1,14 +1,11 @@
-"""MLU row competitors with a common CNRT notifier interval."""
+"""MLU V2 DSA staging ablation competitors (direct vs double-buffer)."""
 
-from dataclasses import asdict
+from copy import deepcopy
 from functools import partial
-import ctypes as C
 import numpy as np
-from compilerinfra_bench import cnrt_timer
-from ..model import Implementation, PreparedCall, EnvironmentUnavailable
+from ..model import EnvironmentUnavailable, Implementation
 
 NAMES = (
-    "intent:bangc",
     "intent-v2:bangc-direct",
     "intent-v2:bangc-double",
 )
@@ -21,113 +18,34 @@ def register(name):
 def prepare(name, impl, case, inputs, env):
     if not env.device.startswith("mlu"):
         raise EnvironmentUnavailable(f"{impl} requires a local MLU")
-    import torch, torch_mlu
-    from .outputs import native_result
+    import torch
+    import torch_mlu  # noqa: F401
 
-    stream = torch.mlu.current_stream(env.device)
-    metadata = {}
-    selection = None
-    if impl == "intent:bangc":
-        import intent
-        from .intent import make_kernel
-        from intent.examples.kernels.normalization.softmax import (
-            stable_softmax,
-            stable_softmax_f16,
-        )
-        from intent.examples.kernels.normalization.rms_norm import weighted_rms_norm
-
-        definition = (
-            (stable_softmax_f16 if inputs[0].dtype == np.float16 else stable_softmax)
-            if name == "softmax"
-            else weighted_rms_norm
-        )
-        kernel = make_kernel(definition, env, "bangc")
-        buffers = intent.HostBuffers(
-            "bangc", env.device, env.options.get("intent", {}).get("bangc", {})
-        )
-        try:
-            args = tuple(
-                buffers.input(v) if isinstance(v, np.ndarray) else v for v in inputs
-            )
-            call = kernel.prepare(*args)
-            buffers.retain_outputs(call.result())
-        except BaseException:
-            buffers.close()
-            kernel.close()
-            raise
-
-        def compile():
-            call.compile()
-            snapshot = call.observation
-            rows = [asdict(c) for c in snapshot.candidates if c.status == "compiled"]
-            if env.options.get("fresh_compile_cache"):
-                from pathlib import Path
-                import os, re
-
-                by_entry = {dict(r["configuration"])["entry"]: r for r in rows}
-                for trace in (Path(os.environ["INTENT_CACHE_DIR"]) / "bangc").glob(
-                    "*/attempts/*/native_compilation.seconds"
-                ):
-                    src = (trace.parent / "kernel.mlu").read_text()
-                    m = re.search(r'extern "C" int (\w+)\(', src)
-                    if m and m.group(1) in by_entry:
-                        by_entry[m.group(1)].update(
-                            seconds=float(trace.read_text()), cache_hit=False
-                        )
-            metadata["cold_compile"] = dict(candidate_count=len(rows), rows=rows)
-
-        def launch():
-            call.enqueue(C.c_void_p(stream.mlu_stream))
-
-        def result():
-            return native_result(call.result())
-
-        from .prepared import native_selection
-        selection = lambda: native_selection(call, kernel)
-
-        def close():
-            kernel.close()
-            buffers.close()
-
-    else:
-        args = tuple(
-            torch.from_numpy(v).to(env.device) if isinstance(v, np.ndarray) else v
-            for v in inputs
-        )
-        from intentdsl.examples import rms_norm, softmax, softmax_f32
-        from .v2_program import bind_definition
-
-        fn = (
-            (softmax if inputs[0].dtype == np.float16 else softmax_f32)
-            if name == "softmax"
-            else rms_norm
-        )
-        spec = env.options.get("compilerinfra", {})
-        cfg = spec.get("configuration")
-        if impl.endswith(("-direct", "-double")):
-            mode = "direct" if impl.endswith("-direct") else "double-buffer"
-            from copy import deepcopy
-
-            cfg = deepcopy(spec.get("configuration") or {})
-            cfg.setdefault("nodes", {}).setdefault("dsa", {}).setdefault(
-                "decisions", {}
-            )["levels/storage/dsa::supply"] = {
-                "strategies": ["levels/storage/dsa::" + mode],
-                "realizer": "levels/storage/dsa::stage-transfers",
-            }
-        prepared = bind_definition(fn, "bangc", args, env, env.device, configuration=cfg)
-        orig_res = prepared.result
-        prepared.result = lambda: orig_res().detach().cpu().numpy()
-        return prepared
-    return PreparedCall(
-        launch,
-        result,
-        compile=compile,
-        close=close,
-        synchronize=stream.synchronize,
-        native_measure=lambda s: cnrt_timer(launch, stream, s),
-        tuning_report=selection,
-        timing="cnrt_notifier",
-        device=env.device,
-        metadata=metadata,
+    args = tuple(
+        torch.from_numpy(v).to(env.device) if isinstance(v, np.ndarray) else v
+        for v in inputs
     )
+    from ..intent_examples import load_intent_examples
+    from .v2_program import bind_definition
+
+    examples = load_intent_examples(env)
+    fn = (
+        (examples.softmax if inputs[0].dtype == np.float16 else examples.softmax_f32)
+        if name == "softmax"
+        else examples.rms_norm
+    )
+    spec = env.options.get("compilerinfra", {})
+    cfg = spec.get("configuration")
+    if impl.endswith(("-direct", "-double")):
+        mode = "direct" if impl.endswith("-direct") else "double-buffer"
+        cfg = deepcopy(spec.get("configuration") or {})
+        cfg.setdefault("nodes", {}).setdefault("dsa", {}).setdefault(
+            "decisions", {}
+        )["levels/storage/dsa::supply"] = {
+            "strategies": ["levels/storage/dsa::" + mode],
+            "realizer": "levels/storage/dsa::stage-transfers",
+        }
+    prepared = bind_definition(fn, "bangc", args, env, env.device, configuration=cfg)
+    orig_res = prepared.result
+    prepared.result = lambda: orig_res().detach().cpu().numpy()
+    return prepared

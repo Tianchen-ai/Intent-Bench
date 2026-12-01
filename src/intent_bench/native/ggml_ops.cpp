@@ -170,10 +170,10 @@ extern "C" void *bench_row_create(int operation, bool half_storage, const void *
 }
 
 extern "C" void *bench_gated_delta_create(const void *const *data, int batch, int tokens,
-                                          int key_heads, int value_heads, int dimension, int threads) {
+                                          int k_heads, int value_heads, int dimension, int threads) {
   try {
-    if (batch<=0 || tokens<=0 || key_heads<=0 || value_heads<=0 || dimension<=0 ||
-        threads<=0 || value_heads%key_heads)
+    if (batch<=0 || tokens<=0 || k_heads<=0 || value_heads<=0 || dimension<=0 ||
+        threads<=0 || value_heads%k_heads)
       throw std::runtime_error("invalid GGML gated delta geometry");
     auto op = std::make_unique<Operation>();
     op->kind = 6;
@@ -185,8 +185,8 @@ extern "C" void *bench_gated_delta_create(const void *const *data, int batch, in
     if (!op->context) throw std::runtime_error("GGML context allocation failed");
     auto *ctx = op->context;
     ggml_tensor *inputs[5] = {
-      ggml_new_tensor_4d(ctx, GGML_TYPE_BF16, dimension, key_heads, tokens, batch),
-      ggml_new_tensor_4d(ctx, GGML_TYPE_BF16, dimension, key_heads, tokens, batch),
+      ggml_new_tensor_4d(ctx, GGML_TYPE_BF16, dimension, k_heads, tokens, batch),
+      ggml_new_tensor_4d(ctx, GGML_TYPE_BF16, dimension, k_heads, tokens, batch),
       ggml_new_tensor_4d(ctx, GGML_TYPE_BF16, dimension, value_heads, tokens, batch),
       ggml_new_tensor_4d(ctx, GGML_TYPE_BF16, 1, value_heads, tokens, batch),
       ggml_new_tensor_4d(ctx, GGML_TYPE_BF16, 1, value_heads, tokens, batch),
@@ -195,11 +195,11 @@ extern "C" void *bench_gated_delta_create(const void *const *data, int batch, in
     for (int i=0; i<5; ++i) values[i] = ggml_cast(ctx, inputs[i], GGML_TYPE_F32);
     // GGML broadcasts heads cyclically; the author groups adjacent value heads.
     // Expand Q/K within the timed graph, retaining the original input storage.
-    if (value_heads != key_heads) {
+    if (value_heads != k_heads) {
       for (int i=0; i<2; ++i) {
-        auto *grouped = ggml_reshape_4d(ctx, values[i], dimension, 1, key_heads, int64_t(tokens)*batch);
-        auto *expanded = ggml_repeat_4d(ctx, grouped, dimension, value_heads/key_heads,
-                                        key_heads, int64_t(tokens)*batch);
+        auto *grouped = ggml_reshape_4d(ctx, values[i], dimension, 1, k_heads, int64_t(tokens)*batch);
+        auto *expanded = ggml_repeat_4d(ctx, grouped, dimension, value_heads/k_heads,
+                                        k_heads, int64_t(tokens)*batch);
         values[i] = ggml_reshape_4d(ctx, expanded, dimension, value_heads, tokens, batch);
       }
     }

@@ -1,6 +1,6 @@
 ---
 name: intentdsl
-description: Use IntentDSL Bench to compare operators, user implementations and compiler backends, choose input cases and local or SSH environments, and inspect latency or throughput. Use for IntentDSL development, GPU PK, baseline comparisons and parameter sweeps; also provides Intent language and compiler tools.
+description: Use IntentDSL Bench in-place on the target machine to compare operators, user implementations and compiler backends, choose input cases and local environments, and inspect latency or throughput. Use for IntentDSL development, GPU PK, baseline comparisons and parameter sweeps; also provides Intent language and compiler tools.
 ---
 
 IntentDSL Bench serves IntentDSL development through a reusable CLI, Python API
@@ -18,14 +18,14 @@ require changes to those components.
   `cases` and `parameter_keys` describe the choices for that particular workload.
   Match the mathematical operation, dtype, layout and state behavior; similar
   names can describe different computations.
-- Select participants explicitly. `intent:triton` and `intent:cutile` are two
+- Select participants explicitly. `intent-v2:triton` and `intent-v2:cutile` are two
   compilations of Intent; `triton` and `cutile` are native implementations.
   `mojo`, `ggml`, `cnnl` and `torch` are also independent implementations.
   A `reference:*` entry is a numerical reference on another execution stack,
   not a same-device performance opponent.
 - Several Intent backends may share ONE selected baseline. For example, a request
   to compare both Intent GPU backends against native Triton becomes
-  `implementations=["intent:triton", "intent:cutile", "triton"], baseline="triton"`.
+  `implementations=["intent-v2:triton", "intent-v2:cutile", "triton"], baseline="triton"`.
   There is no automatic backend-to-baseline pairing. Do not add a native cuTile
   participant just because Intent also targets cuTile. If the user requests more
   native participants, include them explicitly.
@@ -50,11 +50,12 @@ require changes to those components.
   not guessed fields. Small presets and original production inputs serve different
   requests. Do not substitute one for the other without saying so.
 - Discover saved environments with `list_environments`; preserve an environment
-  already selected by the user. The implementation chooses computation; the
-  environment chooses Python, device, host and toolchains. SSH is transport,
-  not a compiler backend. Avoid copying machine settings into operator code.
+  already selected by the user. Install Intent and Intent-Bench on the target machine
+  and run `intent-bench` in-place there (connect via SSH externally when working on
+  a remote host). Avoid copying machine settings into operator code.
 - Use the default `scope="operator"`: prepared complete computation, with CUDA
-  Graph replay and timing event nodes inside the graph, or native CPU/worker timing.
+  Graph replay and timing event nodes inside the graph, or in-process native CPU/CNRT timing.
+  The Bench device layer automatically serializes access via `/tmp/compilerinfra-<device>.lock`.
   Reset and cache flushing are outside the measured graph; mutable inputs are restored
   in their existing buffers. All algorithm-required kernels and state updates remain
   inside. Graph submission is outside the device timing events.
@@ -65,12 +66,10 @@ require changes to those components.
   replay. Do not propose Python micro-optimizations from operator timing alone.
 - `timing="cuda_event"` explicitly chooses ordinary stream events; capture failures
   do not silently fall back to them. `cache="warm"` selects warm-cache runs. Clearing
-  cache never means deleting compiler caches. SSH/startup are outside operator timing.
-- If the execution host lacks oracle dependencies, select `oracle_environment`
-  (CLI `--oracle-env`) explicitly. Bench transfers actual inputs, initial state and
-  outputs with dtype/stride/alias information, then runs the existing oracle and
-  checker there. Intent JIT and performance baselines remain on the execution host.
-  Never count this remote oracle as a same-device performance opponent.
+  cache never means deleting compiler caches.
+- If the active interpreter lacks oracle dependencies, select a local `oracle_environment`
+  (CLI `--oracle-env`) explicitly to run the oracle in another local interpreter.
+  Never count an oracle environment as a performance opponent.
 
 ## Run and explain
 
@@ -99,17 +98,18 @@ It is not the workload catalog. Candidate re-evaluation uses existing code;
 calling a model to generate new code is a separate user action.
 
 Environment profiles live in `~/.config/intent-bench/environments/*.json` or the
-directory set by `INTENT_BENCH_ENVIRONMENTS`. They select Python, device, host and
-toolchain paths. Both Bench and Intent must be installed in the execution Python.
-Remote runs start the ordinary local JIT there; never substitute controller-side
-generation/export or hand-filled ISA, VLEN, memory limits or shape specialization.
-Keep SSH aliases/credentials in the user's SSH configuration.
-Do not put machine addresses into workload definitions or compiler targets.
+directory set by `INTENT_BENCH_ENVIRONMENTS`. They select local Python, device and
+toolchain paths. Both Bench and Intent must be installed in the target machine's Python,
+and `INTENT_ROOT` (or `intent_root` in the profile) points to the `Intent` checkout
+containing `examples/<domain>/`. Run `intent-bench` in-place on the target machine;
+never substitute controller-side generation/export or hand-filled ISA, VLEN, memory
+limits or shape specialization.
 
-All runs use the configured output root (INTENT_BENCH_OUTPUT_ROOT or config.json).
-Latest results are grouped by environment/workload; experiments and daily results
-are separate. The service redirects compiler/provider caches and temporary files.
-SSH profiles require remote_output_root. Do not add output locations in the Intent
+All runs default to the XDG state root (`${XDG_STATE_HOME:-~/.local/state}/intent-bench`,
+overridable via `INTENT_BENCH_OUTPUT_ROOT` or `config.json`). Each run writes to a fresh
+`runs/<id>/` directory and atomically updates the `latest` symlink without deleting
+previous runs. Device locks live at `/tmp/compilerinfra-<device>.lock` and are acquired
+automatically by the Bench device layer. Do not add output locations in the Intent
 checkout or ad-hoc /tmp trees. check_mainline selects its backend explicitly.
 
 When MCP tools are not connected, the same capabilities are available through

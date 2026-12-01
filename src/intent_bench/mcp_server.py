@@ -45,7 +45,7 @@ def run_benchmark(workload: str, implementations: list[str], environment: str | 
     """Start an operator comparison using the ordinary bench CLI. Returns a run path immediately.
 
     Choose participants explicitly. Both Intent GPU backends can share one baseline:
-    implementations=["intent:triton", "intent:cutile", "triton"], baseline="triton".
+    implementations=["intent-v2:triton", "intent-v2:cutile", "triton"], baseline="triton".
     The baseline must be a participant; no default pairing or extra opponent is added.
     Environment selects execution settings independently. Select one named case before
     a parameter sweep; list parameter values form a Cartesian product. CUDA defaults to
@@ -91,16 +91,16 @@ def check_mainline(backend: str, intent_root: str | None = None, programs: list[
                    environment: str | None = None, compiler: str | None = None,
                    stage: str = 'run') -> dict:
     """Run the mainline author's programs through intent-bench check; returns a background run."""
-    from intent.examples import PROGRAMS
+    from .workloads.author_inputs import PROGRAM_NAMES
     from .request import RunRequest
     from .model import Measurement
     from .environments import load_environment
     env = load_environment(environment, compiler=compiler,
                            intent_root=Path(intent_root) if intent_root else None)
-    names = programs or tuple(PROGRAMS)
-    if set(names)-PROGRAMS.keys():
+    names = tuple(programs) if programs else PROGRAM_NAMES
+    if set(names) - set(PROGRAM_NAMES):
         raise ValueError("unknown author program")
-    return jobs.start([RunRequest(f"mainline/{backend}/{name}", ("intent:"+backend,),
+    return jobs.start([RunRequest(f"mainline/{backend}/{name}", ("intent-v2:"+backend,),
                                  env, Measurement(enabled=False), kind="program", stage=stage)
                        for name in names])
 

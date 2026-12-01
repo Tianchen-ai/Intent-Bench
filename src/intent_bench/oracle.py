@@ -12,9 +12,9 @@ from .model import DeviceBusy, Result
 
 
 def validate_request(request, directory, rows):
-    from .engine import apply_provenance_verdict, assign_speedups
+    from .engine import assign_speedups
     from .execution import Workspace
-    from .output import output_root
+    from .output import cpu_thread_env_variables, output_root
 
     rows = [Result(**row) if isinstance(row, dict) else row for row in rows]
     pending = [row for row in rows if row.metadata.get("oracle_capture")]
@@ -34,9 +34,7 @@ def validate_request(request, directory, rows):
             transport="local",
             host=None,
             python=None,
-            output_root=Path(environment.remote_output_root)
-            if workspace.transport == "ssh"
-            else output_root(environment.output_root),
+            output_root=output_root(environment.output_root),
         )
         oracle_request = replace(request, workload=workload, environment=local, oracle_environment=None, output=None)
         (workspace.local / "request.json").write_text(json.dumps(oracle_request.record()))
@@ -58,7 +56,12 @@ def validate_request(request, directory, rows):
             [workspace.python, "-m", "intent_bench.oracle_worker", location],
             timeout=request.timeout,
             log=directory / "oracle.log",
-            environment={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            environment={
+                **os.environ,
+                **cpu_thread_env_variables(local.device, local.threads),
+                "PYTHONDONTWRITEBYTECODE": "1",
+            },
+            cpu_affinity=local.cpus,
         )
         workspace.fetch("validation", directory / "artifacts/oracle-validation")
         if code:
@@ -77,7 +80,6 @@ def validate_request(request, directory, rows):
                 "device": verdict["device"],
                 "actual_inputs_transferred": True,
             }
-            apply_provenance_verdict(row)
             row.stage = "complete" if row.status == "passed" else "correctness"
         scaling = summarize_size_scaling(
             [
@@ -161,13 +163,15 @@ def validate_captured(request, root, participants):
     from .storage import read_tree
 
     environment = request.environment
+    from .output import cpu_thread_env_variables
+
+    os.environ.update(cpu_thread_env_variables(environment.device, environment.threads))
     if environment.cpus is not None:
         cpus = set(environment.cpus)
         if not cpus or not cpus.issubset(os.sched_getaffinity(0)):
             raise ValueError("oracle CPUs must be a nonempty subset of the worker's allowed CPUs")
         os.sched_setaffinity(0, cpus)
     workload = load_workload(request.workload)
-    os.environ["OMP_NUM_THREADS"] = os.environ["MKL_NUM_THREADS"] = str(environment.threads)
     if (torch := sys.modules.get("torch")) is not None:
         torch.set_num_threads(environment.threads)
     rows, references = [], {}

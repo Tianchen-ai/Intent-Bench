@@ -1,52 +1,57 @@
-"""Product checks consume installed author programs through the public local JIT."""
+"""Product checks consume V2 author programs (`Intent/examples/`) through the public local JIT."""
+from __future__ import annotations
+
 import time
 import traceback
-from .loading import intent_environment
-from .model import Result
-from .implementations.intent import backend_options, execution, compile_options
+
+from .exits import resolve_backend_device
+from .implementations.v2_program import prepare as prepare_v2_program
+from .model import Case, Result
+from .workloads.author_inputs import PROGRAM_DESCRIPTIONS, inputs as author_inputs
+
 
 def check_program(request):
     env = request.environment
-    intent_environment(env)
-    from intent.examples import PROGRAMS, load_program
-    from intent.examples.programs.common import ExampleContext
-    from intent.examples.programs import inputs
-    if len(request.implementations) != 1 or not request.implementations[0].startswith("intent:"):
-        raise ValueError("a program check requires one explicit Intent backend")
-    backend = request.implementations[0].partition(":")[2]
-    name = request.workload.rsplit("/",1)[-1]
-    if name not in PROGRAMS:
+    if len(request.implementations) != 1 or not request.implementations[0].startswith("intent-v2:"):
+        raise ValueError("a program check requires one explicit V2 backend (intent-v2:<exit>)")
+    impl_name = request.implementations[0]
+    backend = impl_name.partition(":")[2]
+    name = request.workload.rsplit("/", 1)[-1]
+    if name not in PROGRAM_DESCRIPTIONS:
         raise ValueError(f"unknown author program: {name}")
-    device, workers = execution(env, backend)
-    row = Result(request.workload,"mainline","author",{},request.implementations[0],
-                 device=device,stage=request.stage)
+    device = resolve_backend_device(env, backend, is_v2_exit=True)
+    row = Result(request.workload, "mainline", "author", {}, impl_name, device=device, stage=request.stage)
     start = time.perf_counter()
-    context = ExampleContext(backend,device,compiler=env.compiler,prepared=True,stage=request.stage,
-        workers=workers,
-        backend_options=backend_options(env, backend), options=compile_options(env),
-        tuning_config=env.options.get('tuning_config'))
+    call = None
     try:
-        inputs.seed([request.seed,list(PROGRAMS).index(name)])
-        load_program(name)(context)
-        row.status = {"source":"generated","native":"compiled","run":"executed"}[request.stage]
+        vals = author_inputs(name, request.seed)
+        if request.stage == "source":
+            from .intent_examples import load_intent_examples
+
+            sym = "moe_alignment_into" if name == "moe_alignment" else name
+            getattr(load_intent_examples(env), sym)
+            row.status = "generated"
+        else:
+            call = prepare_v2_program(name, backend, Case("author"), vals, env)
+            if call.compile is not None:
+                call.compile()
+            if request.stage == "run":
+                call.launch()
+                row.status = "executed"
+            else:
+                row.status = "compiled"
         row.metadata["note"] = "Author entry check; execution alone does not establish numerical correctness."
     except Exception as error:
-        row.stage = getattr(error,"stage",request.stage)
-        row.status = ("execution_failed" if row.stage in {"run", "provider_invocation", "provider_tuning"}
-                      else "compilation_failed")
+        row.stage = getattr(error, "stage", request.stage)
+        row.status = (
+            "execution_failed"
+            if row.stage in {"run", "provider_invocation", "provider_tuning"}
+            else "compilation_failed"
+        )
         row.error = str(error)
         row.traceback = traceback.format_exc()
     finally:
-        row.stages_seconds[request.stage] = time.perf_counter()-start
-        row.metadata["artifacts"] = [str(a.cache_directory) for a in context.artifacts]
-        try:
-            context.close()
-        except Exception as error:
-            cleanup_traceback = traceback.format_exc()
-            if row.error:
-                row.metadata["cleanup_error"] = str(error)
-                row.metadata["cleanup_traceback"] = cleanup_traceback
-            else:
-                row.status, row.stage = "cleanup_failed", "cleanup"
-                row.error, row.traceback = str(error), cleanup_traceback
+        row.stages_seconds[request.stage] = time.perf_counter() - start
+        if call is not None and call.close is not None:
+            call.close()
     return row

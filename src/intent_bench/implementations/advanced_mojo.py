@@ -6,7 +6,7 @@ import torch
 from compilerinfra_bench import sample_timer
 
 from ..model import PreparedCall, ImplementationMissing
-from ..corpus.cpu.baselines.mojo.source import prepare_source,view,scalar
+from ..references.modular_mojo.source import prepare_source,view,scalar
 
 
 def bind(entry,tensors,scalars,outputs,env):

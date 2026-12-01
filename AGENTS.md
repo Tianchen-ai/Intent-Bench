@@ -1,32 +1,32 @@
-# IntentDSL Bench
+# IntentDSL Bench Agent 入口
 
-- Build usable operator benchmarks; separate workloads, implementations, execution environments and measurement.
-- A baseline is a selected implementation, not an oracle or a compiler target. Keep workloads which expose Intent expression, compilation, correctness or performance gaps.
-- Do not modify compiler algorithms/lowering to make benchmark outcomes pass. Do not relax tolerances or silently replace implementations/timing methods.
-- No hash, SHA or checksum based artifact/source verification. All run products belong to the configured output root: latest, daily, experiments, cache, build and work. Credentials remain outside source and output.
-- Use apply_patch for semantic changes. Preserve unrelated work in sibling repositories. Do not push without explicit authorization.
-- Existing upstream code retains its attribution. Historical results are observations, not current validation.
-- Deliver reusable interfaces, implementations and plugin capabilities. Do not add test files or expand test runs unless the user requests them; use only necessary direct invocations to confirm the requested tool behavior.
-- FlagGems is not an active baseline or oracle. Historical source and identifiers may be retained in the archive.
-- Intent owns local target discovery, compilation, ABI binding and native launch. Bench adapters call `intentdsl.jit` with an explicit backend; they never fill hardware facts or export from a controller to impersonate native JIT. Baseline adapters own their independent library bindings. Local/SSH transport belongs to execution.py; machine settings belong to external profiles. CLI, API, MCP and suites submit RunRequest through service.run.
-- Author kernels and complete programs are imported from the installed `intentdsl.examples` package. Declaration queries do not compile or probe devices. Experiments keep explicit protocols and historical results; daily defaults do not rewrite paper timing or Agent first submissions.
-- Default measurements cover prepared operator execution. GPU uses graph replay with device timing events; input reset/cache eviction stay outside the measured graph. Python/framework wrappers are lazy, opt-in through host_call, and are not normal benchmark output. Keep all algorithm-required kernels and state updates inside the operator.
-
-## 登记查询与单点生长
-
-完整架构与边界说明以 `compilerinfra` 的 [doc/bench.md](https://github.com/Tianchen-ai/compilerinfra/blob/main/doc/bench.md)（并列克隆时即 `../compilerinfra/doc/bench.md`）为准，不在此重复维护副本。扩展前先用只读查询定位真实登记位置、可达出口、设备与参照实现（登记期零编译、不导入设备 SDK）：
+首次进入本仓时，先用联表查询命令确认产品出口、workload 源码位置、适用设备、同设备参照与就地复现命令（登记期零编译、不导入设备 SDK）：
 
 ```sh
-compilerinfra-agent --workspace ../compilerinfra/projects/intentdsl bench-list '{"exit": "triton"}'
-compilerinfra-agent --workspace ../compilerinfra/projects/intentdsl bench-describe <workload>
+compilerinfra-dev --workspace ../compilerinfra/projects/intentdsl layout
+compilerinfra-dev --workspace ../compilerinfra/projects/intentdsl doctor
+compilerinfra-dev --workspace ../compilerinfra/projects/intentdsl bench-list '{"exit": "triton"}'
+compilerinfra-dev --workspace ../compilerinfra/projects/intentdsl bench-describe softmax
 ```
 
-禁止新增按批次或里程碑命名的文件（如 `group8`），四类扩展各自只改一处：
+## 目录职责与单点生长
 
-1. **新增出口**：只改产品仓 `exits/<exit>/`（声明 `device_kind`），Bench 动态枚举出口。
-2. **新增设备**：只改骨架 `compilerinfra/bench/compilerinfra_bench/devices/<kind>.py`（`DeviceAdapter` 自动发现）。
-3. **新增参照实现**：只改本仓 `src/intent_bench/providers/<lib>.py`（`ReferenceProvider` 自动发现，tag 对骨架不透明）。
-4. **新增 workload**：作者程序写在产品对应领域模块并由 `intentdsl.examples` 导出；Bench 侧只改本仓对应领域文件 `src/intent_bench/workloads/<domain>.py`（登记输入、数学 oracle、参测 tag 与必要的带理由覆盖）。
+完整边界说明见 `compilerinfra` 的 [doc/bench.md](https://github.com/Tianchen-ai/compilerinfra/blob/main/doc/bench.md)。严禁新增 `group8` 等按批次或版本号命名的文件，四类扩展各自只改一处：
+
+- **DSL 作者算子**：放在 `Intent` 仓 `examples/<领域>/`（不在核心可导入包内），Bench 通过 `INTENT_ROOT` 或 `--intent-root` 加载。
+- **Workload 与数学 oracle**：放在本仓 `src/intent_bench/workloads/<领域>.py`（登记输入构造、FP64/原精度数学 oracle、参测能力 tag 与必要的带理由 `ToleranceOverride`）。
+- **参照库 provider**：放在本仓 `src/intent_bench/providers/<库>.py`（`ReferenceProvider` 自动发现，声明 `compiled`/`library`/`eager`；CNNL 与 GGML 通过 `implementations/native_libraries.py` 在同一进程内用 `ctypes` 直接调用，缓存于 `${XDG_CACHE_HOME:-~/.cache}/intent-bench/native/`）。
+- **上游参照源码与许可证**：连同各自 `LICENSE` 放在本仓 `src/intent_bench/references/<上游>/`；新增硬件计时适配器放在 `compilerinfra/bench/compilerinfra_bench/devices/<kind>.py`；新增编译出口放在 `Intent/exits/<exit>/`。
+
+## 目标机就地运行、输出与设备锁
+
+- **就地执行**：在目标机上安装 `compilerinfra`、`Intent` 与 `Intent-Bench`，直接就地运行 `intent-bench`（不做跨机 `scp`/`npy`/Base64 分发；远端机器经外部 SSH 登录后在目标机本地执行）：
+  ```sh
+  INTENT_ROOT=/path/to/Intent intent-bench run softmax --device cuda:0 --case 64x1024-float16 \
+    --impl intent-v2:triton,inductor --baseline inductor
+  ```
+- **运行输出**：默认根目录为 XDG 路径 `${XDG_STATE_HOME:-~/.local/state}/intent-bench`（可用 `INTENT_BENCH_OUTPUT_ROOT` 覆盖）。每次运行独立写入 `runs/<id>/`，并通过原子替换将 `latest` 软链接指向最新一次运行，不删除历史结果；里程碑计分板 CSV 存于 `results/<ver>/`。
+- **设备锁与提交检查**：计时窗口由 `compilerinfra-bench` 设备层自动持锁 `/tmp/compilerinfra-<device>.lock`（CPU 统一为 `cpu`，CUDA/MLU 为 `cuda-0`、`mlu-0` 等）。不修改编译器算法或放宽容差以迁就测试；启用 `.githooks/pre-push`（`git config core.hooksPath .githooks`），未经授权不执行 `git push`。
 
 ## 数值正确
 

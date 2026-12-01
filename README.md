@@ -1,36 +1,69 @@
 # IntentDSL Bench
 
-0.3.0 版在三轮完整调用的离散度之外判断快慢。IntentDSL 2.1.0 里程碑有 336 项同设备对照，244 快、85 平、7 慢。[计分板](https://github.com/Tianchen-ai/Intent/blob/main/doc/plan/v0.6-semantics.md)
+<!-- SCOREBOARD-INLINE:START -->当前五出口同语义计分板覆盖 **367** 个完整调用（**348** 项同机同语义配对：**200 快、126 平、22 慢**，另有 **19** 项无同语义设备参照，主对照取同设备最快成熟实现）。[逐项计时与设备](https://github.com/Tianchen-ai/Intent/blob/main/doc/scoreboard.md)<!-- SCOREBOARD-INLINE:END -->
 
 独立的算子正确性检查与性能比较工具。[English](README.en.md) · [第三方来源](THIRD_PARTY.md)
 
-Intent 负责本机 JIT、目标探测、编译、ABI 绑定与执行；Bench 负责选择输入、实现、
-数值对照、测量及 SSH 启动。V2 的作者程序随 `intentdsl.examples` 安装，`intent:*` 选择 V1，
-没有 Bench 时也能独立使用。
+Intent 负责本机 JIT、目标探测、编译、ABI 绑定与执行；Bench 在目标机**就地**选择输入、实现（含同进程 `ctypes` 原生库绑定）、数值对照与测量。作者算子位于 `Intent` 仓库 `examples/<领域>/` 下（通过 `INTENT_ROOT` 或 `--intent-root` 读取），没有 Bench 时也能独立使用。
 
-## 安装与选择
+## 目标机就地安装与运行
 
-`Intent-Bench` 依赖公开仓 `Tianchen-ai/compilerinfra` 中的领域无关评测骨架包 `compilerinfra-bench`（与 `CompilerInfra` SDK 同版本演进，确保产物许可头与数值判据和编译器保持同步，无需任何非公开资产）。
+`Intent-Bench` 依赖公开仓 `Tianchen-ai/compilerinfra` 中的领域无关评测骨架包 `compilerinfra-bench`，全部编译、验数与计时都在目标机本地进程完成（不再通过跨机 `scp`/`npy`/Base64 分发）。
 
-在按 [IntentDSL 源码安装](https://github.com/Tianchen-ai/Intent#build-from-source) 并列克隆 `compilerinfra`、`Intent` 与 `Intent-Bench` 的环境中，随 SDK 一并安装 `./compilerinfra/bench` 后再安装本仓：
+### GPU / CPU 目标机
+
+在并列克隆 `compilerinfra`、`Intent` 与 `Intent-Bench` 的目标机环境中：
 
 ```sh
-python -m pip install ../compilerinfra/bench
+python -m pip install ../compilerinfra/python ../compilerinfra/bench
 python -m pip install -e .
-export INTENT_BENCH_OUTPUT_ROOT="$PWD/output"
+export INTENT_ROOT="$PWD/../Intent"
 intent-bench describe softmax
-intent-bench run softmax --env examples/environments/gpu.json --output-root "$PWD/output" --case 64x1024-float16 --impl intent-v2:triton,triton --baseline triton --check-only
-intent-bench run softmax --env examples/environments/gpu.json --output-root "$PWD/output" --case 64x1024-float16 --impl intent-v2:triton,triton --baseline triton
+intent-bench run softmax --env examples/environments/gpu.json --case 64x1024-float16 --impl intent-v2:triton,triton --baseline triton --check-only
+intent-bench run softmax --env examples/environments/gpu.json --case 64x1024-float16 --impl intent-v2:triton,triton --baseline triton
 ```
 
-若仅克隆本仓独立使用，可直接从公开仓库子目录安装该依赖：
+若仅克隆本仓独立使用，可直接从公开仓库子目录安装 `compilerinfra-bench`：
 
 ```sh
 python -m pip install "compilerinfra-bench @ git+https://github.com/Tianchen-ai/compilerinfra.git#subdirectory=bench"
 python -m pip install -e .
 ```
 
-也可在 `~/.config/intent-bench/config.json` 设置 `{"output_root":"/absolute/path/output"}`。
+### MLU370 目标机（源码安装与就地运行）
+
+预编译 wheel 尚未发布前，在已安装 Cambricon NeuWare（默认 `/usr/local/neuware`）与 `torch_mlu` 的 MLU370 机器上从源码构建 `compilerinfra` SDK 与 `Intent` CMake 工程，再安装 Python 包并就地执行 `intent-bench`：
+
+```sh
+# 1. 构建并安装 CompilerInfra CMake SDK 与 Python 包
+cmake -S compilerinfra -B build/compilerinfra -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$PWD/.prefix"
+cmake --build build/compilerinfra && cmake --install build/compilerinfra
+python -m pip install ./compilerinfra/python ./compilerinfra/bench
+
+# 2. 构建 Intent 原生编译器并安装 Python 包
+cmake -S Intent -B build/intent -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH="$PWD/.prefix" \
+  -DCMAKE_INSTALL_PREFIX="$PWD/.prefix"
+cmake --build build/intent && cmake --install build/intent
+python -m pip install -e ./Intent/frontend/python
+
+# 3. 安装 Intent-Bench 并在 MLU370 本机就地执行 BANG C 验数与计时
+python -m pip install -e ./Intent-Bench
+export NEUWARE_HOME="${NEUWARE_HOME:-/usr/local/neuware}"
+export INTENT_ROOT="$PWD/Intent"
+intent-bench run softmax \
+  --env ./Intent-Bench/examples/environments/mlu.json \
+  --compiler "$PWD/.prefix/bin/intent-compile" \
+  --case 64x1024-float16 \
+  --impl intent-v2:bangc,cnnl \
+  --baseline cnnl \
+  --option '{"compilerinfra":{"semantic_tier":"approximate_div"}}'
+```
+
+输出根目录默认遵循 XDG 规范（`${XDG_STATE_HOME:-~/.local/state}/intent-bench`），也可通过 `INTENT_BENCH_OUTPUT_ROOT`、`--output-root` 或 `~/.config/intent-bench/config.json` 中的 `{"output_root":"/absolute/path"}` 覆盖。
 `--impl` 必填，baseline 必须是本次显式选择的实现之一；它与数值 oracle 独立。
 同一原生 baseline 可以与多个 Intent 后端比较。Torch 只是按需选择的独立实现，
 普通调用不会自动加上它或额外框架包装。
@@ -55,67 +88,45 @@ FlagGems baseline。使用 describe 查询当前可选实现。
 2. **再跑 Bench 的数值判据**：执行 `intent-bench run <workload> --env <env> --impl <impl> --check-only`，查看 `metadata.numerical_verdict` 报告的判据分支（硬检查 + RMS 缩放 `assert_close` + Dynamo `same()` k 倍 RMSE 与 10 倍最大误差守卫）、编译结果与参照各自相对 FP64 的误差及比值。
 3. **按判据结论分流**：落在判据允许范围内的差异属于浮点归约顺序或已授权许可下的合法差异；超出判据（或触发 NaN/Inf 错位、整数/索引不等、越界/掩码外写入等硬检查失败）才是 bug 候选，按报告中的 `first_failure` 三值与 `next_action` 排查许可、归约精度或编译器变换。
 
-## 执行环境
+## 执行环境与设备锁
 
-环境位于 `~/.config/intent-bench/environments/NAME.json`，也可直接传配置路径。
-可复制 `examples/environments/remote-gpu.json` 或 `mlu.json` 填写自己的 SSH 别名与工具链路径。仓内私有配置可放在 `local-config/`，用 `--env local-config/NAME.json` 读取。
-同一份 RunRequest 被 CLI、Python API、MCP 和 suite 使用：
+环境配置位于 `~/.config/intent-bench/environments/NAME.json`，也可直接向 `--env` 传配置路径（模板见 `examples/environments/{gpu,cpu,mlu}.json`）。同一份 `RunRequest` 被 CLI、Python API、MCP 和 suite 共享：
 
 ```json
 {
-  "transport": "ssh",
-  "host": "gpu-server",
-  "python": "/path/to/venv/bin/python",
-  "remote_output_root": "/path/to/intentdsl_bench/output",
-  "device": "cuda:0",
-  "threads": 8
+  "transport": "local",
+  "device": "mlu:0",
+  "options": {"neuware": "/usr/local/neuware"}
 }
 ```
 
-选定解释器必须已经安装 Bench、Intent（若选择 Intent）及所需 provider。
-SSH 只传输请求和显式的用户 workload 文件，普通运行不会复制产品源码或把控制机
-生成的 artifact 当作远端 JIT。compiler 路径若指定，也是执行机上的路径。
-`intent_root` 仅检查已安装的 editable checkout，不修改导入路径。
-CPU 的 `cpus` 选择允许的执行集合，`threads` 是线程预算，ISA/VLEN 由产品探测。
-MLU 使用 `device: "mlu:0"`，NPU 使用 `device: "npu:0"`。Intent provider 选项按原样放在
-`options.intent.<backend>`，例如 `{"intent":{"mojo":{"compiler":"/path/to/mojo"}}}`
-或 `{"intent":{"bangc":{"neuware":"/usr/local/neuware"}}}`。新增 provider 不需要修改 Bench 的工具链映射。
-`check --backend` 使用安装的 Intent 组件登记；程序比较也公开这些组件，不以是否已有同设备 baseline 限制正确性检查。
+评测一律在目标机就地安装并运行（跨机操作时由使用者或 agent 通过外部 SSH 登录目标机后调用本机 `intent-bench`）。CNNL 与 GGML 等原生库在同一进程内经 `ctypes` 直接绑定共享库（缓存于 `${XDG_CACHE_HOME:-~/.cache}/intent-bench/native/`），不经过临时 `.npy` 或 Base64 进程间序列化。
+CPU 的 `cpus` 选择允许的执行核集合，`threads` 是线程预算，ISA/VLEN 由产品本机探测。
+MLU 使用 `device: "mlu:0"`，Intent 后端选项按原样放在 `options.intent.<backend>`（如 `{"intent":{"mojo":{"compiler":"/path/to/mojo"}}}` 或 `{"intent":{"bangc":{"neuware":"/usr/local/neuware"}}}`）。新增后端不需要修改 Bench 的工具链映射。
+`options.triton_ptxas` 和 `options.triton_ptxas_blackwell` 分别传给本机 `TRITON_PTXAS_PATH` 与 `TRITON_PTXAS_BLACKWELL_PATH`。
 缺少设备计时适配器时明确报错，不以 Python 提交时间冒充算子时间。
 
-执行机缺少原 oracle 的依赖时，可显式选择 `--oracle-env local-cpu`。
-Bench 在执行机完成本机 JIT 和测量，回传实际输入、初始状态与输出；所选环境运行原
-oracle 和原检查器。传输保留 dtype、stride 和共享存储关系，不重新按 seed 猜测输入。
-这不会把 oracle 环境变成性能 baseline；性能对照仍必须在同一执行设备上计时。
-Python 的 `RunRequest.oracle_environment` 与 MCP 的同名参数使用相同服务。
+若当前解释器缺少某个数值 oracle 的可选依赖，可通过 `--oracle-env` 指定本机另一个 Python 环境执行原 oracle 与检查器。
 
-异机验数时，给 `run --check-only` 传入目标环境文件和 oracle 环境文件。
+超时按请求边界处理；失败保留阶段和日志，不自动换后端或计时方式。
+计时窗口由 `compilerinfra-bench` 设备层按规范化设备身份自动获取 `/tmp/compilerinfra-<device>.lock` 互斥锁（CPU 统一为 `/tmp/compilerinfra-cpu.lock`，CUDA/MLU 为 `/tmp/compilerinfra-cuda-0.lock`、`/tmp/compilerinfra-mlu-0.lock` 等），保证同机多任务串行不抢占。
 
-`options.triton_ptxas` 和 `options.triton_ptxas_blackwell` 分别传给 Triton 的
-`TRITON_PTXAS_PATH` 与 `TRITON_PTXAS_BLACKWELL_PATH`，路径属于执行主机。
-它们显式选择该 worker 中所有 Triton 实现使用的汇编器，不在失败后切换工具链。
-GGML/CNNL 等独立 baseline 的 library/header 路径仍由各自环境配置。
-
-超时按请求处理；失败保留阶段和日志，不自动换后端或计时方式。
-同一设备的 Bench 调用互斥，重叠请求报告 skipped_busy。
-外部负载与设备占用仍应在测量前检查。
-
-## 输出
+## 运行输出
 
 ```text
-output/
-  latest/<environment>/<workload>/
-  daily/YYYY-MM-DD/<environment>/
+${XDG_STATE_HOME:-~/.local/state}/intent-bench/
+  runs/<YYYYMMDD-HHMMSS-env-workload-id>/
+  latest -> runs/<最新运行目录>
   experiments/<experiment>/<run>/
-  cache/<environment>/
   build/
   work/
+
+${XDG_CACHE_HOME:-~/.cache}/intent-bench/
+  <environment>/
+  native/
 ```
 
-本轮结果替换对应 latest 中的结果，即使失败也不展示上一轮成功。
-编译产物与共享缓存独立保留；worker 暂存由执行服务回收。
-服务统一设置 Intent、provider、XDG 与临时目录，远端采用其 remote_output_root。
-历史 archive 保留，不被当前结果覆盖。
+每次默认运行写入独立的 `runs/<id>/` 目录，并通过原子替换将 `latest` 软链接指向最新一次运行，保留全部历史运行记录而不覆盖删除旧结果。编译产物与共享缓存独立保留；worker 临时目录由执行服务回收。
 
 ## 测量合同
 
@@ -151,17 +162,19 @@ reset、compile、synchronize、close、native_measure。
 参数绑定和输出分配在 prepare；编译在 compile；所有必需 kernel 在 launch。
 设备 SDK 由被选择的实现延迟导入。
 
-向套件扩展正式组件时，先通过 `compilerinfra-agent` 查询登记位置与出口联表，并遵守单点生长规则（完整说明见 `compilerinfra` 的 [doc/bench.md](https://github.com/Tianchen-ai/compilerinfra/blob/main/doc/bench.md)，数值判据入口见上文与 [docs/numerics.md](docs/numerics.md)）：
+向套件扩展正式组件时，先通过 `compilerinfra-dev` 走一遍入口查询（定位真实单元、可用设备、同设备参照与 `reproduce` 复现命令），并遵守单点生长规则（完整说明见 `compilerinfra` 的 [doc/bench.md](https://github.com/Tianchen-ai/compilerinfra/blob/main/doc/bench.md)，数值判据入口见上文与 [docs/numerics.md](docs/numerics.md)）：
 
 ```sh
-compilerinfra-agent --workspace ../compilerinfra/projects/intentdsl bench-list '{"exit": "triton"}'
-compilerinfra-agent --workspace ../compilerinfra/projects/intentdsl bench-describe <workload>
+compilerinfra-dev --workspace ../compilerinfra/projects/intentdsl layout
+compilerinfra-dev --workspace ../compilerinfra/projects/intentdsl doctor
+compilerinfra-dev --workspace ../compilerinfra/projects/intentdsl bench-list '{"exit": "triton"}'
+compilerinfra-dev --workspace ../compilerinfra/projects/intentdsl bench-describe softmax
 ```
 
 - **新增出口**：只改产品仓 `exits/<exit>/`（声明 `device_kind`）。
 - **新增设备**：只改骨架 `compilerinfra/bench/compilerinfra_bench/devices/<kind>.py`。
-- **新增参照实现**：只改本仓 `src/intent_bench/providers/<lib>.py`。
-- **新增 workload**：作者程序放入产品对应领域示例并由 `intentdsl.examples` 导出，Bench 侧只改本仓 `src/intent_bench/workloads/<domain>.py`（禁止新增 `group8` 等批次命名文件）。
+- **新增参照实现**：`ReferenceProvider` 登记在本仓 `src/intent_bench/providers/<lib>.py`，带许可证的上游参照源码归入 `src/intent_bench/references/<upstream>/`（含 `LICENSE`）。
+- **新增 workload**：作者程序放入产品仓 `examples/<domain>/`，Bench 侧只改本仓 `src/intent_bench/workloads/<domain>.py`（禁止新增 `group8` 等批次命名文件）。
 
 对比已有结果使用 `compare`，重建报告使用 `report`。
 

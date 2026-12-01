@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import partial
 
-from compilerinfra_bench import ProviderClaim, ReferenceProvider
+from compilerinfra_bench import ProviderClaim, ReferenceProvider, attach_device_call
 
 from ..model import PreparedCall
 
@@ -30,7 +30,9 @@ def _prepare_elementwise(name: str, case, inputs, env):
     def run():
         state["output"] = _numpy(name, x)
 
-    return PreparedCall(run, lambda: state["output"], scopes=("prepared_call", "host_call"))
+    return attach_device_call(
+        PreparedCall(run, lambda: state["output"], device="cpu", scopes=("prepared_call", "host_call"))
+    )
 
 
 def _prepare_cpu(name: str, case, x, env):
@@ -41,12 +43,13 @@ def _prepare_cpu(name: str, case, x, env):
     def run():
         state["output"] = reference(name, case, x)
 
-    return PreparedCall(run, lambda: state["output"])
+    return attach_device_call(PreparedCall(run, lambda: state["output"], device="cpu"))
 
 
 PROVIDER = ReferenceProvider(
     name="numpy_openblas",
     description="Independent NumPy / OpenBLAS CPU reference implementations.",
+    category="eager",
     implementation_descriptions={"numpy": "Independent NumPy implementation."},
     claims=(
         ProviderClaim(

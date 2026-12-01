@@ -8,8 +8,10 @@ import numpy as np
 
 from ..model import Case
 from ._domain_common import (
+    bf16_tensor,
     build_domain_workload,
     domain_spec,
+    f16_tensor,
     register_domain,
 )
 
@@ -37,6 +39,20 @@ SPECS = {
                 dict(batch=8, channels=128, height=56, width=56),
             )
         ],
+    ),
+    "qkv_projection": domain_spec(
+        workload_id="corpus/mojo/qkv_projection",
+        family="contraction",
+        oracle="intent_bench.references.pytorch_cpu:qkv_projection",
+        cases=lambda: [Case("P3-T4096-K4096-N4096-f16-8cores-host", dict(tokens=4096, hidden=4096, proj=4096))],
+    ),
+    "moe_expert_projection": domain_spec(
+        workload_id="corpus/triton/moe_expert_projection",
+        v2_symbol="expert_projection",
+        family="ragged",
+        default_baseline="triton",
+        oracle="intent_bench.references.pytorch_cpu:routed_expert_projection_bf16",
+        cases=lambda: [Case("T2048-E8-top2-4096x14336-bf16", dict(tokens=2048, hidden=4096, out=14336, experts=8, topk=2))],
     ),
 }
 
@@ -78,6 +94,28 @@ def _inputs(name, case, seed):
             torch.from_numpy(bias),
         )
 
+    if name == "qkv_projection":
+        t, k, n = p["tokens"], p["hidden"], p["proj"]
+        x = f16_tensor(rng, (t, k), 1.0)
+        packed = f16_tensor(rng, (3, k, n), 1.0)
+        return (x, packed)
+
+    if name == "moe_expert_projection":
+        tokens, hidden, out_dim, experts, topk = p["tokens"], p["hidden"], p["out"], p["experts"], p["topk"]
+        x = bf16_tensor(rng, (tokens, hidden), 1.0)
+        weight = bf16_tensor(rng, (experts, out_dim, hidden), 1.0)
+        ids = torch.stack(
+            (
+                torch.arange(tokens) % experts,
+                (torch.arange(tokens) + 1) % experts,
+            ),
+            dim=1,
+        ).to(torch.int32)
+        flat = ids.flatten()
+        routes = torch.argsort(flat, stable=True).to(torch.int32)
+        offsets = torch.cat((flat.new_zeros(1), torch.bincount(flat, minlength=experts).cumsum(0))).int()
+        return (x, offsets, routes, weight)
+
     raise KeyError(name)
 
 
@@ -96,6 +134,16 @@ def _oracle(name, case, data):
     if name == "depthwise_conv2d":
         x, weight, bias = data
         return F.conv2d(x, weight[:, None, :, :], bias, padding=1, groups=x.shape[1])
+
+    if name == "qkv_projection":
+        from ..references.pytorch_cpu import qkv_projection
+
+        return qkv_projection(*data)
+
+    if name == "moe_expert_projection":
+        from ..references.pytorch_cpu import routed_expert_projection_bf16
+
+        return routed_expert_projection_bf16(*data)
 
     raise KeyError(name)
 

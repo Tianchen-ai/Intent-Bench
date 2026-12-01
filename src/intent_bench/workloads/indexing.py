@@ -11,6 +11,7 @@ from ..model import Case
 from ._domain_common import (
     build_domain_workload,
     domain_spec,
+    f16_tensor,
     register_domain,
 )
 
@@ -50,6 +51,22 @@ SPECS = {
         family="routing",
         oracle="intent_bench.workloads.indexing:_oracle",
         cases=lambda: [Case("128x4096-b8-i32", dict(rows=128, cols=4096, divisor=256))],
+    ),
+    "flaggems_histogram": domain_spec(
+        workload_id="corpus/triton/flaggems_histogram",
+        v2_symbol="histogram",
+        family="statistics",
+        default_baseline="torch",
+        oracle="intent_bench.references.pytorch_cpu:histogram",
+        cases=lambda: [Case("N8388608-bins256-fp32", dict(samples=8 * 1024 * 1024, bins=256))],
+    ),
+    "rotary_embedding_equivalent_index": domain_spec(
+        workload_id="corpus/mojo/rotary_embedding_equivalent_index",
+        family="variants",
+        oracle="intent_bench.references.pytorch_cpu:rotary_embedding_flat",
+        cases=lambda: [
+            Case("rows65536-D128-heads32-f16-8cores-host", dict(heads=32, tokens=2048, dim=128))
+        ],
     ),
 }
 
@@ -101,6 +118,21 @@ def _inputs(name, case, seed):
         vals_np = np.broadcast_to(np.arange(cols, dtype=np.int32)[None, :], (rows, cols)).copy()
         return (keys, torch.from_numpy(vals_np), int(divisor))
 
+    if name == "flaggems_histogram":
+        n, bins = p["samples"], p["bins"]
+        vals = rng.integers(0, bins, size=(n,), dtype=np.int32).astype(np.float32)
+        return (torch.from_numpy(vals),)
+
+    if name == "rotary_embedding_equivalent_index":
+        heads, tokens, dim = p["heads"], p["tokens"], p["dim"]
+        rows = heads * tokens
+        half = dim // 2
+        return (
+            f16_tensor(rng, (rows, dim), 1.0),
+            f16_tensor(rng, (tokens, half), 1.0),
+            f16_tensor(rng, (tokens, half), 1.0),
+        )
+
     raise KeyError(name)
 
 
@@ -140,6 +172,16 @@ def _oracle(name, case, data):
             torch.from_numpy(out_v),
             torch.from_numpy(offsets),
         )
+
+    if name == "flaggems_histogram":
+        from ..references.aten_rows import histogram
+
+        return histogram(data[0], 256)
+
+    if name == "rotary_embedding_equivalent_index":
+        from ..references.pytorch_cpu import rotary_embedding_flat
+
+        return rotary_embedding_flat(*data)
 
     raise KeyError(name)
 

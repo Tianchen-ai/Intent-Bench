@@ -48,6 +48,29 @@ SPECS = {
         oracle="intent_bench.workloads.reductions:_oracle",
         cases=lambda: [Case("4096x4096-bf16", dict(rows=4096, cols=4096, eps=1e-6))],
     ),
+    "fused_add_rms_norm": domain_spec(
+        workload_id="corpus/triton/fused_add_rms_norm",
+        family="normalization",
+        default_baseline="triton",
+        oracle="intent_bench.references.pytorch_cpu:fused_add_rms_norm",
+        cases=lambda: [Case("8192x4096-bf16", dict(rows=8192, cols=4096, eps=1e-6))],
+    ),
+    "dropout_residual_rms_norm": domain_spec(
+        workload_id="corpus/mojo/dropout_residual_rms_norm",
+        family="normalization",
+        oracle="intent_bench.references.pytorch_cpu:dropout_residual_rms_norm",
+        cases=lambda: [
+            Case("4096x4096-bf16-seed17-p0.1-8cores-host", dict(rows=4096, cols=4096, eps=1e-6))
+        ],
+    ),
+    "layer_norm_backward": domain_spec(
+        workload_id="corpus/mojo/layer_norm_backward",
+        family="backward",
+        oracle="intent_bench.references.aten_rows:bucketed_norm_backward",
+        cases=lambda: [
+            Case("4096x4096-partial128-bf16-8cores-host", dict(rows=4096, cols=4096, eps=1e-5))
+        ],
+    ),
 }
 
 
@@ -109,6 +132,43 @@ def _inputs(name, case, seed):
             float(eps),
         )
 
+    if name == "fused_add_rms_norm":
+        r, c, eps = p["rows"], p["cols"], p["eps"]
+        return (
+            bf16_tensor(rng, (r, c), 1.0),
+            bf16_tensor(rng, (r, c), 1.0),
+            bf16_tensor(rng, (c,), 1.0),
+            1.0 / float(c),
+            float(eps),
+            0.0,
+        )
+
+    if name == "dropout_residual_rms_norm":
+        r, c, eps = p["rows"], p["cols"], p["eps"]
+        return (
+            bf16_tensor(rng, (r, c), 0.5),
+            bf16_tensor(rng, (r, c), 0.5),
+            bf16_tensor(rng, (c,), 1.0),
+            bf16_tensor(rng, (r, c), 0.25),
+            bf16_tensor(rng, (r, c), 0.25),
+            17,
+            0.9,
+            1.0 / 0.9,
+            1.0 / float(c),
+            float(eps),
+            1.0,
+        )
+
+    if name == "layer_norm_backward":
+        r, c, eps = p["rows"], p["cols"], p["eps"]
+        x = bf16_tensor(rng, (r, c), 0.5)
+        dy = bf16_tensor(rng, (r, c), 0.05)
+        weight = bf16_tensor(rng, (c,), 1.0)
+        values = x.float()
+        mean = values.mean(dim=1)
+        inv = torch.rsqrt((values - mean[:, None]).square().mean(dim=1) + float(eps))
+        return (x, dy, weight, mean, inv, 1.0 / float(c))
+
     raise KeyError(name)
 
 
@@ -159,6 +219,21 @@ def _oracle(name, case, data):
         dx = ((wdy - normed * proj) * rstd).to(torch.bfloat16)
         dw = (dyf * normed).sum(dim=0)
         return dx, dw
+
+    if name == "fused_add_rms_norm":
+        from ..references.pytorch_cpu import fused_add_rms_norm
+
+        return fused_add_rms_norm(*data)
+
+    if name == "dropout_residual_rms_norm":
+        from ..references.pytorch_cpu import dropout_residual_rms_norm
+
+        return dropout_residual_rms_norm(*data)
+
+    if name == "layer_norm_backward":
+        from ..references.aten_rows import bucketed_norm_backward
+
+        return bucketed_norm_backward(*data)
 
     raise KeyError(name)
 

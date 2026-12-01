@@ -1,15 +1,7 @@
-"""The original six RVV cases with independent Weft and Intent preparation."""
-from functools import partial
-import random
-import struct
+"""The original six RVV cases with independent Weft preparation."""
 import numpy as np
 
-from compilerinfra_bench import transfer_to_device
-
-from ..exits import resolve_backend_device, v2_exit_names
-from ..implementations.v2_program import bind
-from ..model import Case, EnvironmentUnavailable, Implementation, Workload
-from ..providers import provider_implementations
+from ..model import EnvironmentUnavailable
 
 
 def check_execution(environment, requires_ime):
@@ -67,12 +59,13 @@ def q4_projection_reference(weights, activation, *, fp64=False):
 def prepare_weft_source(kernel: str, args, env):
     from ..implementations.triton_weft_source import prepare
 
+    args = tuple(x.detach().cpu().numpy() if hasattr(x, "detach") else np.asarray(x) for x in args)
     projection = kernel.startswith("q4_k")
     matrix = kernel.startswith("i8_")
     linear = kernel == "causal_linear_attention_f32"
     ime = matrix or kernel.endswith("_ime")
     check_execution(env, ime)
-    prefix = "corpus/cpu/baselines/triton_weft/"
+    prefix = "references/triton_weft/"
     if projection:
         n, g, _ = args[0].shape
         return prepare(
@@ -114,87 +107,4 @@ def prepare_weft_source(kernel: str, args, env):
         outputs,
         bindings,
         env,
-    )
-
-
-def build(row):
-    name = row["kernel"]
-    projection = name.startswith("q4_k")
-    matrix = name.startswith("i8_")
-    linear = name == "causal_linear_attention_f32"
-    ime = matrix or name.endswith("_ime")
-
-    def inputs(case, seed):
-        rng = np.random.default_rng(seed)
-        if projection:
-            rng_py = random.Random(seed)
-            n = k = 4096
-            g = k // 256
-            packed = bytearray(rng_py.randbytes(n * g * 144))
-            for offset in range(0, len(packed), 144):
-                struct.pack_into("<ee", packed, offset, rng_py.uniform(0.001, 0.004), rng_py.uniform(0.002, 0.008))
-            return (
-                np.frombuffer(packed, dtype="uint8").reshape(n, g, 144),
-                np.array([rng_py.uniform(-1, 1) for _ in range(k)], dtype="float32").reshape(g, 256),
-            )
-        if matrix:
-            m = 1 if name == "i8_gemv_bias" else 128
-            return (
-                rng.integers(-128, 128, (m, 4096), dtype="int8"),
-                rng.integers(-128, 128, (4096, 4096), dtype="int8"),
-                rng.integers(-1024, 1024, (4096,), dtype="int32"),
-            )
-        data = tuple(rng.normal(size=(8, 128, 32)).astype("float32") for _ in range(3))
-        return data if linear else (*data, 32**-0.5)
-
-    def generated(case, args, env):
-        from ..implementations.weft_intent import prepare
-
-        check_execution(env, ime)
-        reference = (
-            "intent.examples.kernels.quantization.quantized_projection:quantized_projection"
-            if projection
-            else "intent.examples.kernels.contraction.gemm:gemm_i8"
-            if matrix
-            else "intent.examples.kernels.streaming.attention_f32:" + name
-        )
-        return prepare(reference, args, env)
-
-    def oracle(case, args):
-        if projection:
-            return q4_projection_reference(*args)
-        if matrix:
-            return (args[0].astype("float64") @ args[1].astype("float64") + args[2]).astype("int32")
-        q, k, v = args[:3]
-        if linear:
-            states = np.einsum("bsd,bsv->bsdv", k, v).cumsum(1)
-            return np.einsum("bsd,bsdv->bsv", q, states), states[:, -1]
-        scores = (q @ k.swapaxes(-1, -2)) * args[3]
-        scores = np.where(np.triu(np.ones((q.shape[1], k.shape[1]), dtype=bool), 1), -np.inf, scores)
-        probabilities = np.exp(scores - scores.max(-1, keepdims=True))
-        return probabilities / probabilities.sum(-1, keepdims=True) @ v
-
-    implementations = provider_implementations(row["name"])
-    implementations["intent:weft"] = Implementation("intent:weft", generated)
-    if projection and not ime:
-
-        def projection_call(backend, case, args, env):
-            device = resolve_backend_device(env, backend, is_v2_exit=True)
-            if device == "cpu":
-                check_execution(env, False)
-            else:
-                args = tuple(transfer_to_device(args, device))
-            return bind("q4_projection", backend, args, env, device)
-
-        for backend in v2_exit_names():
-            key = "intent-v2:" + backend
-            implementations[key] = Implementation(key, partial(projection_call, backend))
-    return Workload(
-        row["name"],
-        [Case(row["case"], {"profile": "original"})],
-        inputs,
-        implementations,
-        oracle=oracle,
-        family=row["family"],
-        parameter_keys=(),
     )

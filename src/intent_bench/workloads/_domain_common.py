@@ -21,6 +21,8 @@ def domain_spec(
     oracle: str,
     cases,
     workload_id: str | None = None,
+    v2_symbol: str | None = None,
+    v2_args=None,
     tags: Sequence[str] = (),
     default_baseline: str | None = None,
 ) -> dict:
@@ -30,6 +32,8 @@ def domain_spec(
         "oracle": oracle,
         "cases": cases,
         "workload_id": workload_id,
+        "v2_symbol": v2_symbol,
+        "v2_args": v2_args,
         "tags": tuple(tags),
         "default_baseline": default_baseline,
         "source_file": frame.f_code.co_filename,
@@ -96,8 +100,12 @@ def build_domain_workload(
     def prepare_v2(impl, case, data, env):
         device = resolve_backend_device(env, impl, tags=all_tags)
         backend = impl.partition(":")[2]
-        symbol = resolve_variant_symbol(wname, name, case=case, env=env, device=device)
-        return bind_v2(symbol, backend, transfer_tensors(data, device), env, device)
+        raw_symbol = cfg.get("v2_symbol") or name
+        symbol = resolve_variant_symbol(wname, raw_symbol, case=case, env=env, device=device)
+        v2_data = transfer_tensors(data, device)
+        if v2_args_fn := cfg.get("v2_args"):
+            v2_data = v2_args_fn(*v2_data)
+        return bind_v2(symbol, backend, v2_data, env, device)
 
     impls = provider_implementations(all_tags, oracle=oracle_bound)
     for impl in v2_implementation_names():

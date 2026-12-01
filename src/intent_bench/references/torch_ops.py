@@ -6,7 +6,7 @@ supplied buffers; their workload adapters restore those buffers before each run.
 import torch
 import torch.nn.functional as F
 
-from ..corpus.cpu.baselines.pytorch.cpu_runtime import (
+from ..references.pytorch_cpu import (
     adamw,
     batch_norm_training as _batch_norm_training,
     conv1d_same,

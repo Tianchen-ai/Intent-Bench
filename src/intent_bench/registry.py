@@ -8,7 +8,6 @@ import pkgutil
 
 from compilerinfra_bench import SuiteRegistry
 
-from . import catalog as corpus_catalog
 from . import workloads as workloads_pkg
 from .exits import override_product_exits
 from .loading import load
@@ -24,7 +23,6 @@ def build_registry(exits=None) -> SuiteRegistry:
 
 
 def _populate(suite: SuiteRegistry) -> SuiteRegistry:
-    corpus_catalog.register(suite)
     for mod_info in sorted(pkgutil.iter_modules(workloads_pkg.__path__), key=lambda m: m.name):
         if mod_info.name.startswith("_"):
             continue

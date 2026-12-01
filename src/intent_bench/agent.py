@@ -16,7 +16,7 @@ from .results import save,table
 
 
 def task_data(args):
-    from .corpus.agent_tritonbench import tasks
+    from .references.tritonbench.agent import tasks
     suite=tasks.read_suite(args.suite)
     task=next((x for x in suite['tasks'] if x['id']==args.task),None)
     if task is None:raise ValueError(f"task {args.task} is not in the selected suite")
@@ -34,13 +34,14 @@ def evaluate(args):
     def prepare(function,call):
         call=call.to_device(args.device)
         from .trees import clone, restore
+        from .storage import byte_storage
         initial=clone((call.args,call.kwargs))
         state={}
         def run():
             value=call.call(function)
             if call.bound.get('out') is not None and value is not call.bound['out']:
                 raise ValueError("the task out buffer must be returned")
-            if args.task=='permute_copy' and value.untyped_storage().data_ptr()==call.bound['input'].untyped_storage().data_ptr():
+            if args.task=='permute_copy' and byte_storage(value).data_ptr()==byte_storage(call.bound['input']).data_ptr():
                 raise ValueError("permute_copy requires a fresh output allocation")
             state['output']=value
         def outputs():
@@ -56,14 +57,14 @@ def evaluate(args):
         if args.language=='intent':
             intent_environment(env)
             import torch
-            from .corpus.agent_tritonbench.program import ProgramContext,load_program
+            from .references.tritonbench.agent.program import ProgramContext,load_program
             context=ProgramContext(args.compiler,args.program.parent,language='intent',target=args.target,
                                    device=torch.device(args.device).index or 0)
             module=load_program(args.program,language='intent')
             function=module.build(context)
             metadata['artifacts']=[str(artifact.cache_directory) for artifact in context.generated.values()]
         else:
-            from .corpus.agent_tritonbench.policy import validate_program
+            from .references.tritonbench.agent.policy import validate_program
             validate_program(args.program,language='triton')
             function=load(str(args.program)+':build')(SimpleNamespace(language='triton',target=args.target,device=args.device))
         prepared=prepare(function,call)
@@ -93,7 +94,7 @@ def generate(args):
         raise FileExistsError("Agent generation requires a new experiment output directory")
     if args.codex:
         intent_environment(Environment(intent_root=args.intent_root))
-        from .corpus.agent_tritonbench.generation import generate_trial
+        from .references.tritonbench.agent.generation import generate_trial
         if not args.state_root or not args.triton_ref or not args.intent_root:
             raise ValueError('the isolated Codex preset requires --state-root, --triton-ref and --intent-root')
         (args.state_root/'candidates').mkdir(parents=True,exist_ok=True)
@@ -124,7 +125,7 @@ def generate(args):
 def main(argv):
     parser=argparse.ArgumentParser(prog='intent-bench agent')
     sub=parser.add_subparsers(dest='action',required=True)
-    default_suite=Path(__file__).parent/'corpus/agent_tritonbench/suite-100.json'
+    default_suite=Path(__file__).parent/'references/tritonbench/agent/suite-100.json'
     for action in ('generate','evaluate'):
         p=sub.add_parser(action)
         p.add_argument('--reference',type=Path,required=True)

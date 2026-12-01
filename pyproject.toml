@@ -1,14 +1,13 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "intentdsl-bench"
-version = "0.3.0"
+dynamic = ["version"]
 description = "Extensible operator correctness and performance comparisons"
 readme = "README.md"
-license = "Apache-2.0"
-license-files = ["LICENSE", "src/intent_bench/licenses/*.txt"]
+license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "compilerinfra-bench==0.6.0"]
 
@@ -26,7 +25,7 @@ intent-bench-mcp = "intent_bench.mcp_server:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-intent_bench = ["**/*.json", "**/*.mojo", "**/*.cpp", "**/*.c", "**/*.h", "**/*.cu", "**/*.mlu", "**/*.cuh", "**/*.md", "licenses/*.txt", "plugin/.mcp.json", "plugin/.codex-plugin/plugin.json"]
+intent_bench = ["**/*.json", "**/*.mojo", "**/*.cpp", "**/*.c", "**/*.h", "**/*.cu", "**/*.mlu", "**/*.cuh", "**/*.md", "references/*/LICENSE", "plugin/.mcp.json", "plugin/.codex-plugin/plugin.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

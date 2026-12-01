@@ -51,7 +51,7 @@ def library(root, compiler, onednn=False, dnnl_prefix=None, *, aoti=False, vllm=
                                "-o",str(matrix_object)],text=True,capture_output=True,timeout=180)
         (build/"onednn-compile.log").write_text(result.stdout+result.stderr)
         if result.returncode:
-            from ..corpus._common.measurement import PipelineStageError
+            from ..source_support import PipelineStageError
             raise PipelineStageError("source_native_compilation",
                 f"oneDNN 3.x development headers are required (environment option dnnl_prefix); "
                 f"see {build/'onednn-compile.log'}\n{result.stderr}")
@@ -62,7 +62,7 @@ def library(root, compiler, onednn=False, dnnl_prefix=None, *, aoti=False, vllm=
     result = subprocess.run(command, text=True, capture_output=True, timeout=180)
     (build/"compile.log").write_text(result.stdout+result.stderr)
     if result.returncode:
-        from ..corpus._common.measurement import PipelineStageError
+        from ..source_support import PipelineStageError
         raise PipelineStageError("source_native_compilation", f"ATen binding build failed: {build/'compile.log'}\n{result.stderr}")
     native = C.CDLL(str(build/"aten.so"))
     native.bench_aten_create.argtypes = [C.c_int, C.c_int, C.c_int, C.POINTER(C.c_void_p),

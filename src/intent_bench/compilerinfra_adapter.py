@@ -40,6 +40,8 @@ def bench_list(
         exit_filter=exit,
         device_kind=device_kind,
     )
+    for row in entries:
+        row["implementations"] = [i for i in row["implementations"] if not i.startswith("intent:")]
     return {
         "count": len(entries),
         "exits": {
@@ -50,10 +52,59 @@ def bench_list(
     }
 
 
+def _build_reproduce_commands(
+    workload: str,
+    entry: dict[str, Any],
+    cases: list[dict[str, Any]],
+    details: list[dict[str, Any]],
+) -> dict[str, str]:
+    default_case = cases[0]["name"] if cases else ""
+    dev_for_kind = {"cuda": "cuda:0", "mlu": "mlu:0", "cpu": "cpu"}
+    tier_excluded = {
+        (item["implementation"], dk)
+        for item in entry.get("semantic_comparisons", ())
+        if item.get("tier") not in (None, "default")
+        for dk in item.get("device_kinds", ())
+    }
+    reproduce: dict[str, str] = {}
+    for ex_item in entry.get("exits", ()):
+        if not ex_item.get("valid", True):
+            continue
+        ex_name = ex_item["exit"]
+        impl_name = ex_item["implementation"]
+        dk = ex_item["device_kind"]
+        dev = dev_for_kind.get(dk, dk)
+        rank = {"library": 0, "eager": 1, "compiled": 2} if dk == "mlu" else {"compiled": 0, "library": 1, "eager": 2}
+        candidates = [
+            d
+            for d in details
+            if d.get("kind") == "library"
+            and dk in d.get("device_kinds", ())
+            and (d["name"], dk) not in tier_excluded
+        ]
+        candidates.sort(key=lambda d: rank.get(d.get("category", "eager"), 3))
+        case_arg = f" --case {default_case}" if default_case else ""
+        if candidates:
+            ref = candidates[0]["name"]
+            reproduce[ex_name] = (
+                f"INTENT_ROOT=<Intent> intent-bench run {workload} --device {dev}{case_arg} "
+                f"--impl {impl_name},{ref} --baseline {ref}"
+            )
+        else:
+            reproduce[ex_name] = (
+                f"INTENT_ROOT=<Intent> intent-bench run {workload} --device {dev}{case_arg} "
+                f"--impl {impl_name} --check-only"
+            )
+    return reproduce
+
+
 def bench_describe(*, workload: str, exits: Any = None) -> dict[str, Any]:
     suite, parsed_exits = _resolve_suite_and_exits(exits)
     with override_product_exits(parsed_exits):
         entry = suite.describe_entry(workload, exits=parsed_exits)
+        entry["implementations"] = [
+            item for item in entry["implementations"] if not item.startswith("intent:")
+        ]
         decl: WorkloadDeclaration = suite[workload]
         if "case" in decl.metadata:
             cases = [{"name": decl.metadata["case"], "parameters": {}}]
@@ -69,6 +120,9 @@ def bench_describe(*, workload: str, exits: Any = None) -> dict[str, Any]:
             }
             for item in entry["implementations"]
         ]
+        entry["reproduce"] = _build_reproduce_commands(
+            workload, entry, cases, entry["implementation_details"]
+        )
     return entry
 
 

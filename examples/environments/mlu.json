@@ -1,10 +1,6 @@
 {
-  "description": "Run ordinary Intent JIT and CNNL on the MLU execution host",
-  "transport": "ssh",
-  "host": "mlu-server",
-  "python": "/path/to/worker-venv/bin/python",
-  "remote_output_root": "/path/to/intentdsl_bench/output",
-  "compiler": "/path/to/intent-compile/on/server",
+  "description": "In-place Cambricon MLU execution; run directly on the MLU host",
+  "transport": "local",
   "device": "mlu:0",
   "options": {"neuware": "/usr/local/neuware"}
 }

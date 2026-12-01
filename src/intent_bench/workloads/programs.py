@@ -1,439 +1,351 @@
-"""Compare installed author programs using their own input construction.
+"""Compare V2 author programs (`Intent/examples/`) against mature provider baselines."""
+from __future__ import annotations
 
-The registered programs each submit one complete call. Kernel definitions,
-constexprs and multi-kernel composition remain in intent.examples; this module
-only binds comparison implementations and observes their declared outputs.
-"""
-from compilerinfra_bench import attach_device_call, cnrt_timer, map_leaves, sample_timer
+from dataclasses import replace
 
-from ..model import Case, EnvironmentUnavailable, Implementation, PreparedCall, Workload
+from compilerinfra_bench import attach_device_call, cnrt_timer, sample_timer
+
+from ..model import Case, Implementation, PreparedCall, Workload
 from ..providers import provider_implementations
-from .author_inputs import Definition as _Definition, inputs as author_inputs, invoke as invoke_author
-
-PROGRAM_NAMES = (
-    "relu",
-    "softmax",
-    "transpose",
-    "embedding",
-    "layer_norm",
-    "gemm",
-    "batched_gemm",
-    "histogram",
-    "swiglu",
-    "rope",
-    "jagged_mean",
-    "cumsum",
-    "batch_norm",
-    "group_norm_backward",
-    "adamw",
-    "cholesky",
-    "dropout",
-    "attention",
-    "paged_decode",
-    "mamba_chunk_state",
-    "gated_delta",
-    "csr_spmv",
-    "ragged_gemm",
-    "int8_gemm",
-    "causal_convolution",
-    "moe_alignment",
-    "nonzero",
-    "causal_linear_attention",
-    "fp8_gemm",
-    "q4_projection",
+from .author_inputs import (
+    MOE_BLOCK_SIZE,
+    MOE_EXPERTS,
+    MOE_PADDED_ROUTES,
+    MUTABLE_INPUT_INDICES,
+    PROGRAM_DESCRIPTIONS,
+    ProgramInput,
+    inputs as author_inputs,
+    project_reference_output,
 )
 
-
-def backends():
-    from importlib.util import find_spec
-    import json
-    spec = find_spec("intent")
-    if spec is None:
-        return ()
-    # Use the package loader so editable installations and wheels expose the
-    # same product declaration, without executing intent's package initializer.
-    root = spec.loader.get_resource_reader("intent").files()
-    return tuple(json.loads(root.joinpath("targets").joinpath("components.json").read_text(encoding="utf-8")))
-
-
-def _capture_results(value, getter, bindings):
-    if isinstance(value, (tuple, list)):
-        for index, item in enumerate(value):
-            _capture_results(item, lambda index=index: getter()[index], bindings)
-    elif isinstance(value, dict):
-        for key, item in value.items():
-            _capture_results(item, lambda key=key: getter()[key], bindings)
-    else:
-        bindings[id(value)] = getter
-
-
-def _mutable_arguments(program):
-    from intent.language.annotations import ConstexprSpec, ViewKind, ViewSpec
-    if not isinstance(program, _Definition):
-        return tuple(program.mutable_inputs)
-    parameters = [p.annotation for p in program.definition.signature.parameters.values()
-                  if not isinstance(p.annotation, ConstexprSpec)
-                  and not (isinstance(p.annotation, ViewSpec) and p.annotation.kind is ViewKind.OUT)]
-    return tuple(i for i, p in enumerate(parameters)
-                 if isinstance(p, ViewSpec) and p.kind is ViewKind.INOUT)
+PROGRAM_NAMES = tuple(PROGRAM_DESCRIPTIONS)
 
 
 def _device(env, backend=None):
     from ..exits import resolve_backend_device
+
     return resolve_backend_device(env, backend)
-
-
-def _intent(name, backend, values, env):
-    from ..loading import intent_environment
-    intent_environment(env)
-    from intent.examples.programs.common import ExampleContext
-    from ..implementations.intent import backend_options, execution, compile_options
-
-    class PrepareContext(ExampleContext):
-        invocation = None
-
-        def call(self, program, *arguments):
-            if self.invocation is not None:
-                raise NotImplementedError("register complete multi-call author orchestration before benchmarking it")
-            self.buffers.begin()
-            self.invocation = program.prepare(*arguments)
-            return self.invocation.result()
-
-    device, workers = execution(env, backend)
-    context = PrepareContext(backend, device, compiler=env.compiler, stage="native",
-                             workers=workers,
-                             backend_options=backend_options(env, backend), options=compile_options(env),
-                             tuning_config=env.options.get('tuning_config'))
-    try:
-        output = invoke_author(name, values, context)
-        if context.invocation is None:
-            raise ValueError("author program did not submit its complete call")
-        call = context.invocation
-        from intent.examples.programs.inputs import Array
-        # Author returns can include original InOut arrays alongside Out values.
-        # Resolve those arrays to the same resident buffers already bound above.
-        output = map_leaves(output, lambda value: context.buffers.input(value, element=value.dtype)
-                            if isinstance(value, Array) else value)
-        restore = tuple(context.buffers.resetters.values())
-        metadata = {"author_program": name, "input_profile": "installed author program",
-                    "compiler_artifacts": [str(a.cache_directory) for a in context.artifacts]}
-        reset = lambda: [function() for function in restore]
-        def selection():
-            from ..implementations.prepared import native_selection
-            selections = [native_selection(call, k) for k in context.kernels]
-            return selections[0] if len(selections) == 1 else {"members": selections}
-        if backend == "bangc":
-            from ..implementations.bangc import prepare_sequence
-            prepared = prepare_sequence(call, output, environment=env, reset=reset,
-                                        close=context.close, owners=context)
-            prepared.metadata.update(metadata)
-            prepared.tuning_report = selection
-            return prepared
-        native_measure = None
-        if device == "cpu":
-            from ..implementations.prepared import intent_sequence
-            def result():
-                from ..implementations.outputs import native_result
-                return native_result(output)
-            native = intent_sequence(call, result, reset=reset, metadata=metadata)
-            def close():
-                try:
-                    native.close()
-                finally:
-                    context.close()
-            from dataclasses import replace
-            return replace(native, close=close, owners=context, tuning_report=selection,
-                compiler_observations=lambda: [a.observation for k in context.kernels for a in k.artifacts
-                                                if a.observation is not None])
-        return PreparedCall(call.launch, lambda: output, compile=call.compile,
-            reset=reset, close=context.close, native_measure=native_measure, tuning_report=selection,
-            timing="cpu_native_monotonic" if native_measure else None,
-            device=context.device, owners=context,
-            metadata=metadata,
-            compiler_observations=lambda: [a.observation for k in context.kernels for a in k.artifacts
-                                            if a.observation is not None])
-    except Exception:
-        context.close()
-        raise
 
 
 def _q4_reference(values, env, implementation):
     from ..workloads.weft import q4_projection_reference
 
-    class Context:
-        invocation = None
-        def compile(self, *args, **kwargs):
-            return None
-        def call(self, program, weights, activation):
-            if implementation == "aten:source":
-                import torch
-                from ..references.aten_rows import q4_projection
-                from ..corpus._common.measurement import functional_launch
-                device = _device(env, implementation)
-                if device.startswith("mlu"):
-                    import torch_mlu
-                args = tuple(torch.as_tensor(v.data, device=device) for v in (weights, activation))
-                call = functional_launch(lambda: q4_projection(*args))
-                call.device = device
-                call.metadata["library"] = "ATen Q4_K dot including Q8_K activation quantization"
-                self.invocation = attach_device_call(call)
-            elif implementation == "ggml":
-                from dataclasses import replace
-                from ..implementations.native_libraries import ggml
-                call = ggml("q4_projection_packed", None, (weights.data, activation.data), env)
-                get_output = call.result
-                self.invocation = replace(call, result=lambda: get_output().reshape(-1))
-            elif implementation == "oracle":
-                import torch
-                fp64 = torch.empty((), dtype=torch.float32).dtype == torch.float64
-                self.invocation = PreparedCall(lambda: None,
-                    lambda fp64=fp64: q4_projection_reference(weights.data, activation.data, fp64=fp64), device="cpu")
-            else:
-                raise NotImplementedError(("q4_projection", implementation))
-            return None
-
+    weights_in, activation_in = values["arguments"]
+    weights_np = weights_in.to_numpy()
+    activation_np = activation_in.to_numpy()
     _device(env, implementation)
-    context = Context()
-    invoke_author("q4_projection", values, context)
-    context.invocation.metadata.update(author_program="q4_projection", input_profile="installed author program")
-    return context.invocation
+
+    if implementation in {"aten:source", "inductor"}:
+        import torch
+        from ..providers._common import attach_inductor_warmup, compile_with_inductor
+        from ..references.aten_rows import q4_projection
+        from ..source_support import functional_launch
+
+        device = _device(env, implementation)
+        if device.startswith("mlu"):
+            import torch_mlu  # noqa: F401
+        if device == "cpu":
+            torch.set_num_threads(env.threads)
+        args = (torch.as_tensor(weights_np, device=device), torch.as_tensor(activation_np, device=device))
+        raw_fn = lambda: q4_projection(*args)
+        fn = compile_with_inductor(raw_fn) if implementation == "inductor" else raw_fn
+        call = functional_launch(fn)
+        call.device = device
+        call.owners = args
+        call.metadata["library"] = (
+            f"PyTorch Inductor Q4_K dot ({device})"
+            if implementation == "inductor"
+            else "ATen Q4_K dot including Q8_K activation quantization"
+        )
+        call = attach_device_call(call)
+        if implementation == "inductor":
+            call = attach_inductor_warmup(call)
+    elif implementation == "ggml":
+        from ..implementations.native_libraries import ggml
+
+        raw_call = ggml("q4_projection_packed", None, (weights_np, activation_np), env)
+        get_output = raw_call.result
+        call = replace(raw_call, result=lambda: get_output().reshape(-1))
+    elif implementation == "oracle":
+        import torch
+
+        fp64 = torch.empty((), dtype=torch.float32).dtype == torch.float64
+        call = PreparedCall(
+            lambda: None,
+            lambda fp64=fp64: q4_projection_reference(weights_np, activation_np, fp64=fp64),
+            device="cpu",
+        )
+    else:
+        raise NotImplementedError(("q4_projection", implementation))
+
+    call.metadata.update(author_program="q4_projection", input_profile="V2 author program")
+    return call
 
 
 def prepare_program_reference(name, values, env, implementation="torch", *, allow_subnormal_ftz=False):
+    if implementation == "inductor" and name != "q4_projection":
+        import torch
+        from ..providers._common import attach_inductor_warmup, compile_with_inductor
+        from ..providers.torch_aten import _PROGRAM_ATEN_SOURCE
+
+        base_impl = "aten:source" if name in _PROGRAM_ATEN_SOURCE else "torch"
+        if env.device in ("cpu", "auto"):
+            torch.set_num_threads(env.threads)
+        call = prepare_program_reference(
+            name, values, env, base_impl, allow_subnormal_ftz=allow_subnormal_ftz
+        )
+        holder = getattr(call, "_fn_holder", None)
+        if not holder:
+            raise NotImplementedError((name, "inductor"))
+        orig_fn = holder[0]
+        holder[0] = compile_with_inductor(orig_fn)
+        call.metadata["library"] = f"PyTorch Inductor ({call.device}, from {base_impl})"
+        call = attach_device_call(call)
+        return attach_inductor_warmup(call)
     if implementation == "ggml" and name in ("relu", "transpose", "layer_norm", "softmax"):
         from ..implementations.native_libraries import ggml
-        args = tuple(arg.to_numpy() if hasattr(arg, "to_numpy") else arg for arg in values["arguments"])
+
+        args = tuple(arg.to_numpy() if isinstance(arg, ProgramInput) else arg for arg in values["arguments"])
         return ggml(name, None, args, env)
     if name == "q4_projection":
         return _q4_reference(values, env, implementation)
+
     import torch
-    from intent.examples.programs.inputs import Array
-    from ..corpus._common.measurement import functional_launch
+    from ..source_support import functional_launch
 
     device = _device(env, implementation)
     if implementation in {"cnnl", "oracle"} and device.startswith(("mlu:", "npu:")):
         device = "cpu"
-    dtypes = {"f16": torch.float16, "f32": torch.float32, "bf16": torch.bfloat16,
-              "i8": torch.int8, "u8": torch.uint8, "i32": torch.int32, "i64": torch.int64,
-              "f8e4m3fn": torch.float8_e4m3fn}
-    buffers, results = {}, {}
+    if device.startswith("mlu:"):
+        import torch_mlu  # noqa: F401
+    dtypes = {
+        "f16": torch.float16,
+        "f32": torch.float32,
+        "bf16": torch.bfloat16,
+        "i8": torch.int8,
+        "u8": torch.uint8,
+        "i32": torch.int32,
+        "i64": torch.int64,
+        "f8e4m3fn": torch.float8_e4m3fn,
+    }
 
-    def tensor(value):
-        if not isinstance(value, Array):
+    def to_tensor(value):
+        if not isinstance(value, ProgramInput):
             return value
-        if id(value) in buffers:
-            return buffers[id(value)]
-        # Preserve BF16 storage bits; NumPy's BF16 is not a torch.from_numpy dtype.
-        data = torch.frombuffer(value.data, dtype=dtypes[value.dtype]).reshape(value.shape)
-        buffers[id(value)] = data.to(device)
-        return buffers[id(value)]
+        dt = dtypes[value.dtype]
+        if value.dtype == "f8e4m3fn":
+            raw = torch.from_numpy(value.data.copy()).reshape(value.shape).to(device)
+            return raw.view(dt)
+        cpu_t = torch.frombuffer(bytearray(value.data.tobytes()), dtype=dt).reshape(value.shape).clone()
+        return cpu_t.to(device)
 
-    class ReferenceContext:
-        invocation = None
+    arguments = tuple(to_tensor(v) for v in values["arguments"])
+    mutable = MUTABLE_INPUT_INDICES.get(name, ())
 
-        def compile(self, definition, *, constexprs=None):
-            # Author construction still describes its composition; the independent
-            # library call does not compile or interpret Intent kernel definitions.
-            return _Definition(definition)
+    def bind_call(call):
+        initial = []
+        for index in mutable:
+            val = arguments[index]
+            if val.device.type == "cpu":
+                import numpy as np
 
-        def bind(self, call, arguments, mutable):
-            self.invocation = call
-            initial = []
-            for index in mutable:
-                value = arguments[index]
-                if value.device.type == "cpu":
-                    import numpy as np
-                    contents = value.detach().view(torch.uint8).numpy()
-                    saved = contents.copy()
-                    initial.append(lambda contents=contents, saved=saved: np.copyto(contents, saved))
-                else:
-                    saved = value.clone()
-                    initial.append(lambda value=value, saved=saved: value.copy_(saved))
-            if initial:
-                call.reset = lambda: [restore() for restore in initial]
-            # Some library APIs allocate their output lazily. One unmeasured
-            # invocation establishes the author's return-tree projections.
-            try:
-                call.launch()
-            except Exception:
-                if call.close:
-                    call.close()
-                raise
-            output = call.result()
-            _capture_results(output, call.result, results)
-            return output
-
-        def call(self, program, *arguments):
-            if self.invocation is not None:
-                raise NotImplementedError("register the full author sequence before benchmarking it")
-            arguments = tuple(tensor(value) for value in arguments)
-            mutable = _mutable_arguments(program)
-            if implementation == "aten:cpu":
-                from ..implementations.aten_cpu import prepare
-                op_name = ("batched_gemm_subnormal_ftz"
-                           if name == "batched_gemm" and allow_subnormal_ftz else name)
-                return self.bind(prepare(op_name, arguments, env), arguments, mutable)
-            if implementation == "inductor:cpu":
-                from ..implementations.aoti_cpu import prepare
-                return self.bind(prepare(name, arguments, env), arguments, mutable)
-            if implementation == "vllm:cpu":
-                from ..implementations.aten_cpu import prepare
-                from intent.examples.kernels.routing.moe_align import EXPERTS, BLOCK_SIZE, PADDED_ROUTES
-                return self.bind(prepare("vllm_moe_alignment",
-                    (*arguments, EXPERTS, BLOCK_SIZE, PADDED_ROUTES), env), arguments, mutable)
-            if implementation == "ggml":
-                from ..implementations.native_libraries import ggml
-                if name != "gated_delta":
-                    raise NotImplementedError((name, implementation))
-                *values, scale = arguments
-                if scale != values[0].shape[-1]**-0.5:
-                    raise ValueError("GGML gated delta uses inverse-square-root query scaling")
-                if any(value.dtype != torch.bfloat16 or not value.is_contiguous() for value in values):
-                    raise ValueError("GGML gated delta binding requires contiguous BF16 inputs")
-                bits = tuple(value.view(torch.uint16).numpy() for value in values)
-                return self.bind(ggml(name, None, bits, env), arguments, mutable)
-            if implementation == "cnnl":
-                from ..implementations.native_libraries import cnnl
-                operation = "matmul" if name == "gemm" else name
-                call = cnnl(operation, None, tuple(value.numpy() for value in arguments), env)
-                return self.bind(call, arguments, mutable)
-            if name == "histogram" and implementation == "aten:source":
-                from ..references.aten_rows import histogram
-                call = functional_launch(lambda: histogram(arguments[0], 256))
-                call.device = device
-                call.metadata["library"] = "ATen integer histogram with excluded bin"
-                return self.bind(attach_device_call(call), arguments, mutable)
-            if name == "histogram":
-                from ..implementations.cub import histogram
-                return self.bind(histogram(arguments[0], env), arguments, mutable)
-            if implementation == "mojo":
-                if name == "rope":
-                    from ..implementations.max_rope import prepare
-                    return self.bind(prepare(arguments, env), arguments, mutable)
-                from types import SimpleNamespace
-                from ..corpus.cpu.baselines.mojo.modular.normalization.layer_norm.layer_norm_runtime import prepare
-                native = prepare(SimpleNamespace(workers=env.threads, executable=env.options.get("mojo")),
-                                 *arguments)
-                metadata = {"library": "MAX rowwise LayerNorm moments",
-                            "reference_source": "corpus/cpu/baselines/mojo/modular/normalization/layer_norm/layer_norm.mojo"}
-                call = PreparedCall(native.launch, native.result, device=device,
-                    timing="cpu_native_monotonic", owners=native, metadata=metadata,
-                    native_measure=lambda settings: sample_timer(native, settings, lambda: None, metadata=metadata))
-                return self.bind(call, arguments, mutable)
-            from ..references.author_programs import prepare as prepare_additional
-            if name in {"csr_spmv", "ragged_gemm", "int8_gemm", "causal_convolution", "moe_alignment", "nonzero"}:
-                from ..references.author_irregular import prepare
-                return self.bind(prepare(name, implementation, arguments, env), arguments, mutable)
-            if name in {"attention", "paged_decode", "mamba_chunk_state", "gated_delta", "causal_linear_attention", "fp8_gemm"}:
-                from ..references.author_streaming import prepare
-                return self.bind(prepare(name, implementation, arguments, env), arguments, mutable)
-            if name in {"swiglu", "rope", "jagged_mean", "cumsum", "batch_norm",
-                        "group_norm_backward", "adamw", "cholesky", "dropout"}:
-                return self.bind(prepare_additional(name, implementation, arguments, env), arguments, mutable)
-            x = arguments[0]
-            source = "PyTorch ATen "+device.split(":")[0].upper()
-            if implementation == "triton":
-                from ..corpus import PROJECT_ROOT
-                from ..corpus._common.loading import load_module
-                paths = {
-                    "softmax": "triton/normalization/softmax/02-fused-softmax_runtime.py",
-                    "layer_norm": "triton/normalization/layer_norm/05-layer-norm_runtime.py",
-                    "gemm": "triton/gemm/dense/03-matrix-multiplication_runtime.py",
-                    "embedding": "liger-kernel/embedding/lookup/embedding_runtime.py",
-                }
-                path = PROJECT_ROOT/"corpus/gpu/baselines/triton"/paths[name]
-                runtime = load_module(path, "author_reference_"+name)
-                if name == "softmax":
-                    native = runtime.load_softmax()
-                    function = lambda: native(x)
-                elif name == "gemm":
-                    native = runtime.load_matmul()
-                    function = lambda: native(*arguments)
-                elif name == "layer_norm":
-                    native = runtime.load_layer_norm()
-                    function = lambda: native(x, (x.shape[-1],), arguments[1], arguments[2], arguments[4])
-                else:
-                    function = lambda: runtime.LigerEmbeddingFunction.apply(*arguments)
-                source = str(path)
-            elif implementation == "cutile":
-                from ..corpus import PROJECT_ROOT
-                from ..implementations.context import Context
-                from ..source_support import tilegym_source
-                context = Context(env.compiler, PROJECT_ROOT, None, "cutile", environment=env)
-                path = ("activation/relu/relu.py" if name == "relu" else "gemm/batched/bmm.py")
-                module = tilegym_source(context, "corpus/gpu/baselines/cutile/tilegym/"+path, "author_"+name)
-                function = (lambda: module.relu(x)) if name == "relu" else (
-                    lambda: module.bmm(*arguments, transpose_a=False, transpose_b=False,
-                                       static_persistent=True, compiler_timeout=60))
-                source = "NVIDIA TileGym/"+path
-            elif implementation in {"oracle", "aten:source"} and name == "layer_norm":
-                from ..references.aten_rows import raw_moment_norm
-                function = lambda: raw_moment_norm(*arguments)
-                source = "ATen FP32 raw moments and rsqrt"
-            elif implementation in {"oracle", "aten:source"} and name == "softmax":
-                from ..references.aten_rows import softmax
-                function = lambda: softmax(x)
-                source = "ATen FP32 exp, sum and div"
-            elif name == "relu":
-                function = lambda: torch.relu(x)
-            elif name == "softmax":
-                function = lambda: torch.softmax(x, dim=-1)
-            elif name == "transpose":
-                function = lambda: x.t().contiguous()
-            elif name == "embedding":
-                function = lambda: torch.nn.functional.embedding(arguments[1], x)
-            elif name == "layer_norm":
-                function = lambda: torch.nn.functional.layer_norm(
-                    x, (x.shape[-1],), arguments[1], arguments[2], arguments[4])
-            elif name == "gemm":
-                function = lambda: torch.mm(x, arguments[1])
-            elif name == "batched_gemm":
-                if device == "cpu" and not allow_subnormal_ftz:
-                    function = lambda: torch.bmm(x.float(), arguments[1].float()).to(torch.bfloat16)
-                else:
-                    function = lambda: torch.bmm(x, arguments[1])
+                contents = val.detach().view(torch.uint8).numpy()
+                saved = contents.copy()
+                initial.append(lambda contents=contents, saved=saved: np.copyto(contents, saved))
             else:
-                raise NotImplementedError(name)
-            call = functional_launch(function)
-            call.device = device
-            call.owners = arguments
-            if device == "cpu" and implementation == "aten:source":
-                call = attach_device_call(call)
-            if device.startswith("mlu:"):
-                import torch_mlu
-                stream = torch.mlu.current_stream(device)
-                if (name == "batched_gemm" and implementation == "torch" and
-                        "370" in torch.mlu.get_device_name(x.device.index)):
-                    call.metadata["numerical_contract"] = "allow_subnormal_ftz"
-                    call.metadata["scope_note"] = (
-                        "Native MLU370 BF16 bmm flushes subnormal inputs and products. "
-                        "This matches the author-unspecified BF16 dot and explicit FTZ. "
-                        "Explicit IEEE or FP32-product is a separate contract.")
-                call.native_measure = lambda settings: cnrt_timer(call.launch, stream, settings)
-                call.synchronize = stream.synchronize
-                call.timing = "cnrt_notifier"
-            call.metadata["library"] = source
-            return self.bind(call, arguments, mutable)
+                saved = val.clone()
+                initial.append(lambda val=val, saved=saved: val.copy_(saved))
+        if initial:
+            call.reset = lambda: [restore() for restore in initial]
+        try:
+            call.launch()
+        except Exception:
+            if call.close:
+                call.close()
+            raise
+        return call
 
-    context = ReferenceContext()
-    output = invoke_author(name, values, context)
-    if context.invocation is None:
-        raise ValueError("author program did not submit its complete call")
-    if device.startswith("mlu:") and implementation in {"torch", "aten:source"} and not context.invocation.native_measure:
+    if implementation == "aten:cpu":
+        from ..implementations.aten_cpu import prepare
+
+        op_name = "batched_gemm_subnormal_ftz" if name == "batched_gemm" and allow_subnormal_ftz else name
+        call = bind_call(prepare(op_name, arguments, env))
+    elif implementation == "inductor:cpu":
+        from ..implementations.aoti_cpu import prepare
+
+        call = bind_call(prepare(name, arguments, env))
+    elif implementation == "vllm:cpu":
+        from ..implementations.aten_cpu import prepare
+
+        call = bind_call(
+            prepare("vllm_moe_alignment", (*arguments, MOE_EXPERTS, MOE_BLOCK_SIZE, MOE_PADDED_ROUTES), env)
+        )
+    elif implementation == "ggml":
+        from ..implementations.native_libraries import ggml
+
+        if name != "gated_delta":
+            raise NotImplementedError((name, implementation))
+        *gvals, scale = arguments
+        if scale != gvals[0].shape[-1] ** -0.5:
+            raise ValueError("GGML gated delta uses inverse-square-root query scaling")
+        if any(v.dtype != torch.bfloat16 or not v.is_contiguous() for v in gvals):
+            raise ValueError("GGML gated delta binding requires contiguous BF16 inputs")
+        bits = tuple(v.view(torch.uint16).numpy() for v in gvals)
+        call = bind_call(ggml(name, None, bits, env))
+    elif implementation == "cnnl":
+        from ..implementations.native_libraries import cnnl
+
+        operation = "matmul" if name == "gemm" else name
+        call = bind_call(cnnl(operation, None, tuple(v.numpy() for v in arguments), env))
+    elif name == "histogram" and implementation == "aten:source":
+        from ..references.aten_rows import histogram
+
+        c = functional_launch(lambda: histogram(arguments[0], 256))
+        c.device = device
+        c.metadata["library"] = "ATen integer histogram with excluded bin"
+        call = bind_call(attach_device_call(c))
+    elif name == "histogram":
+        from ..implementations.cub import histogram
+
+        call = bind_call(histogram(arguments[0], env))
+    elif implementation == "mojo":
+        if name == "rope":
+            from ..implementations.max_rope import prepare
+
+            call = bind_call(prepare(arguments, env))
+        else:
+            from types import SimpleNamespace
+            from ..references.modular_mojo.modular.normalization.layer_norm.layer_norm_runtime import prepare
+
+            native = prepare(SimpleNamespace(workers=env.threads, executable=env.options.get("mojo")), *arguments)
+            metadata = {
+                "library": "MAX rowwise LayerNorm moments",
+                "reference_source": "references/modular_mojo/modular/normalization/layer_norm/layer_norm.mojo",
+            }
+            c = PreparedCall(
+                native.launch,
+                native.result,
+                device=device,
+                timing="cpu_native_monotonic",
+                owners=native,
+                metadata=metadata,
+                native_measure=lambda settings: sample_timer(native, settings, lambda: None, metadata=metadata),
+            )
+            call = bind_call(c)
+    elif name in {"csr_spmv", "ragged_gemm", "int8_gemm", "causal_convolution", "moe_alignment", "nonzero"}:
+        from ..references.author_irregular import prepare
+
+        call = bind_call(prepare(name, implementation, arguments, env))
+    elif name in {"attention", "paged_decode", "mamba_chunk_state", "gated_delta", "causal_linear_attention", "fp8_gemm"}:
+        from ..references.author_streaming import prepare
+
+        call = bind_call(prepare(name, implementation, arguments, env))
+    elif name in {"swiglu", "rope", "jagged_mean", "cumsum", "batch_norm", "group_norm_backward", "adamw", "cholesky", "dropout"}:
+        from ..references.author_programs import prepare as prepare_additional
+
+        call = bind_call(prepare_additional(name, implementation, arguments, env))
+    else:
+        x = arguments[0]
+        source = "PyTorch ATen " + device.split(":")[0].upper()
+        if implementation == "triton":
+            from ..source_support import PACKAGE_ROOT as PROJECT_ROOT, load_module
+
+            paths = {
+                "softmax": "triton/normalization/softmax/02-fused-softmax_runtime.py",
+                "layer_norm": "triton/normalization/layer_norm/05-layer-norm_runtime.py",
+                "gemm": "triton/gemm/dense/03-matrix-multiplication_runtime.py",
+                "embedding": "liger-kernel/embedding/lookup/embedding_runtime.py",
+            }
+            path = PROJECT_ROOT / "references" / paths[name]
+            runtime = load_module(path, "author_reference_" + name)
+            if name == "softmax":
+                native = runtime.load_softmax()
+                function = lambda: native(x)
+            elif name == "gemm":
+                native = runtime.load_matmul()
+                function = lambda: native(*arguments)
+            elif name == "layer_norm":
+                native = runtime.load_layer_norm()
+                function = lambda: native(x, (x.shape[-1],), arguments[1], arguments[2], arguments[4])
+            else:
+                function = lambda: runtime.LigerEmbeddingFunction.apply(*arguments)
+            source = str(path)
+        elif implementation == "cutile":
+            from ..implementations.context import Context
+            from ..source_support import PACKAGE_ROOT as PROJECT_ROOT, tilegym_source
+
+            context = Context(env.compiler, PROJECT_ROOT, None, "cutile", environment=env)
+            path = "activation/relu/relu.py" if name == "relu" else "gemm/batched/bmm.py"
+            module = tilegym_source(context, "references/tilegym/" + path, "author_" + name)
+            function = (lambda: module.relu(x)) if name == "relu" else (
+                lambda: module.bmm(*arguments, transpose_a=False, transpose_b=False, static_persistent=True, compiler_timeout=60)
+            )
+            source = "NVIDIA TileGym/" + path
+        elif implementation in {"oracle", "aten:source"} and name == "layer_norm":
+            from ..references.aten_rows import raw_moment_norm
+
+            function = lambda: raw_moment_norm(*arguments)
+            source = "ATen FP32 raw moments and rsqrt"
+        elif implementation in {"oracle", "aten:source"} and name == "softmax":
+            from ..references.aten_rows import softmax
+
+            function = lambda: softmax(x)
+            source = "ATen FP32 exp, sum and div"
+        elif name == "relu":
+            function = lambda: torch.relu(x)
+        elif name == "softmax":
+            function = lambda: torch.softmax(x, dim=-1)
+        elif name == "transpose":
+            function = lambda: x.t().contiguous()
+        elif name == "embedding":
+            function = lambda: torch.nn.functional.embedding(arguments[1], x)
+        elif name == "layer_norm":
+            function = lambda: torch.nn.functional.layer_norm(
+                x, (x.shape[-1],), arguments[1], arguments[2], arguments[4]
+            )
+        elif name == "gemm":
+            function = lambda: torch.mm(x, arguments[1])
+        elif name == "batched_gemm":
+            if device == "cpu" and not allow_subnormal_ftz:
+                function = lambda: torch.bmm(x.float(), arguments[1].float()).to(torch.bfloat16)
+            else:
+                function = lambda: torch.bmm(x, arguments[1])
+        else:
+            raise NotImplementedError(name)
+
+        c = functional_launch(function)
+        c.device = device
+        c.owners = arguments
+        if device == "cpu" and implementation in {"torch", "aten:source"}:
+            c = attach_device_call(c)
+        if device.startswith("mlu:"):
+            stream = torch.mlu.current_stream(device)
+            if name == "batched_gemm" and implementation == "torch" and "370" in torch.mlu.get_device_name(x.device.index):
+                c.metadata["numerical_contract"] = "allow_subnormal_ftz"
+                c.metadata["scope_note"] = (
+                    "Native MLU370 BF16 bmm flushes subnormal inputs and products. "
+                    "This matches the author-unspecified BF16 dot and explicit FTZ. "
+                    "Explicit IEEE or FP32-product is a separate contract."
+                )
+            c.native_measure = lambda settings: cnrt_timer(c.launch, stream, settings)
+            c.synchronize = stream.synchronize
+            c.timing = "cnrt_notifier"
+        c.metadata["library"] = source
+        call = bind_call(c)
+
+    if device.startswith("mlu:") and implementation in {"torch", "aten:source"} and not call.native_measure:
         stream = torch.mlu.current_stream(device)
-        call = context.invocation
         call.synchronize = stream.synchronize
         call.native_measure = lambda settings: cnrt_timer(call.launch, stream, settings, call.reset)
         call.timing = "cnrt_notifier"
-    if implementation == "aten:source" and device == "cpu":
-        attach_device_call(context.invocation)
-    context.invocation.metadata.update(author_program=name, input_profile="installed author program")
-    from dataclasses import replace
-    def observe(value):
-        if isinstance(value, Array):
-            return buffers[id(value)]
-        return results[id(value)]() if id(value) in results else value
-    return replace(context.invocation, result=lambda: map_leaves(output, observe))
+    if implementation in {"torch", "aten:source"} and device == "cpu":
+        attach_device_call(call)
+    call.metadata.update(author_program=name, input_profile="V2 author program")
+    raw_result = call.result
+    wrapped = replace(call, result=lambda: project_reference_output(name, raw_result(), arguments))
+    if hasattr(call, "_fn_holder"):
+        wrapped._fn_holder = call._fn_holder
+    return wrapped
 
 
 def register(suite):
@@ -444,17 +356,14 @@ def register(suite):
     lines = open(src_file, encoding="utf-8").read().splitlines()
     line_map = {}
     for idx, text in enumerate(lines, 1):
-        stripped = text.strip().rstrip(",")
-        if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
-            key = stripped[1:-1]
-            if key in PROGRAM_NAMES and key not in line_map:
+        for key in PROGRAM_NAMES:
+            if f'"{key}"' in text and key not in line_map:
                 line_map[key] = idx
 
-    v1_providers = tuple("intent:" + backend for backend in backends())
     for name in PROGRAM_NAMES:
         wname = "program/" + name
         extra_meta = {
-            "description": "Installed author program with its original inputs and complete call",
+            "description": PROGRAM_DESCRIPTIONS[name],
         }
         if name != "batched_gemm":
             extra_meta["case"] = "author"
@@ -469,10 +378,10 @@ def register(suite):
             factory="intent_bench.workloads.programs:build",
             argument=name,
             tags=(wname,),
-            implementations=[*v1_providers, *v2_registrations(name)],
+            implementations=[*v2_registrations(name)],
             oracle=oracle_id,
             source_file=src_file,
-            source_line=line_map.get(name, 14),
+            source_line=line_map.get(name, 1),
             extra_metadata=extra_meta,
         )
 
@@ -482,48 +391,76 @@ def build(name):
         raise KeyError(name)
     wname = "program/" + name
     implementations = provider_implementations(wname)
-    for backend in backends():
-        implementations["intent:"+backend] = Implementation("intent:"+backend,
-            lambda case, values, env, backend=backend: _intent(name, backend, values, env))
     from ..implementations.v2_program import registrations
+
     implementations.update(registrations(name))
-    # Histogram's independent CPU oracle also checks excluded bins in the author
-    # input; its output is integer, so exact equality applies to counts.
+
     def histogram_oracle(case, values):
         import numpy as np
         import torch
-        class Context:
-            def compile(self, *args, **kwargs): return None
-            def call(self, program, samples):
-                indices = samples.data.astype(np.int32)
-                counts = np.bincount(indices[(indices >= 0) & (indices < 256)], minlength=256).astype(np.int32)
-                return torch.from_numpy(counts)
-        return invoke_author(name, values, Context())
-    oracle = histogram_oracle if name == "histogram" else Implementation(
-        "oracle", lambda case, values, env: prepare_program_reference(
-            name, values, env, "oracle",
-            allow_subnormal_ftz=bool(case.parameters.get("allow_subnormal_ftz"))))
+
+        samples = values["arguments"][0].to_numpy()
+        indices = samples.astype(np.int32)
+        counts = np.bincount(indices[(indices >= 0) & (indices < 256)], minlength=256).astype(np.int32)
+        return torch.from_numpy(counts)
+
+    oracle = (
+        histogram_oracle
+        if name == "histogram"
+        else Implementation(
+            "oracle",
+            lambda case, values, env: prepare_program_reference(
+                name,
+                values,
+                env,
+                "oracle",
+                allow_subnormal_ftz=bool(case.parameters.get("allow_subnormal_ftz")),
+            ),
+        )
+    )
     canonicalize = None
     if name == "nonzero":
         canonicalize = lambda out: (out["indices"], out["counts"]) if isinstance(out, dict) else out
     elif name == "moe_alignment":
+
         def canonicalize(out):
             import torch
-            from intent.examples.kernels.routing.moe_align import BLOCK_SIZE
-            from ..sides.cutile_moe_alignment_source import _canonical_alignment
+
             if isinstance(out, dict):
-                if out["block_size"] != BLOCK_SIZE:
+                if out["block_size"] != MOE_BLOCK_SIZE:
                     raise AssertionError("MoE alignment block size differs")
                 items = (out["route_ids"], out["expert_blocks"], out["total_padded"])
             else:
                 items = out
-            tensors = tuple(
+            sorted_ids, expert_ids, total = (
                 v.detach().cpu() if isinstance(v, torch.Tensor) else torch.as_tensor(v)
                 for v in items
             )
-            return _canonical_alignment(*tensors)
-    cases = ([Case("author"), Case("subnormal_ftz", {"allow_subnormal_ftz": True})]
-             if name == "batched_gemm" else [Case("author")])
-    return Workload("program/"+name, cases, lambda case, seed: author_inputs(name, seed),
-        implementations, oracle=oracle, canonicalize=canonicalize,
-        family="program", parameter_keys=())
+            total_value = int(total.reshape(-1)[0].item())
+            blocks = total_value // MOE_BLOCK_SIZE
+            canonical_ids = sorted_ids[:total_value].clone()
+            active_experts = expert_ids[:blocks]
+            for expert in range(MOE_EXPERTS):
+                expert_blocks = torch.nonzero(active_experts == expert).flatten()
+                if expert_blocks.numel() == 0:
+                    continue
+                begin = int(expert_blocks[0].item()) * MOE_BLOCK_SIZE
+                end = (int(expert_blocks[-1].item()) + 1) * MOE_BLOCK_SIZE
+                canonical_ids[begin:end] = torch.sort(canonical_ids[begin:end]).values
+            return (canonical_ids, active_experts, total)
+
+    cases = (
+        [Case("author"), Case("subnormal_ftz", {"allow_subnormal_ftz": True})]
+        if name == "batched_gemm"
+        else [Case("author")]
+    )
+    return Workload(
+        "program/" + name,
+        cases,
+        lambda case, seed: author_inputs(name, seed),
+        implementations,
+        oracle=oracle,
+        canonicalize=canonicalize,
+        family="program",
+        parameter_keys=(),
+    )

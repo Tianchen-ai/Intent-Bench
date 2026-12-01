@@ -1,8 +1,21 @@
 """Small independent cases complement the retained production profiles."""
 
-from ..catalog import ADVANCED_OPERATIONS as NAMES
 from ..model import Case, Implementation, Workload
 from ..providers import provider_implementations
+
+NAMES = (
+    "scaled_fp8_gemm",
+    "fused_linear_cross_entropy",
+    "flash_attention_bias",
+    "flash_varlen_attention",
+    "chunk_retention",
+    "flash_attention_inline",
+    "flash_attention_select",
+    "flash_attention_full_causal_stream",
+    "mamba3_siso_step",
+    "mamba3_siso_forward",
+    "paged_gqa_f16_reduction",
+)
 
 
 def data(name, case, seed):
@@ -123,7 +136,7 @@ def reference(name, args):
         output = advanced.mamba3_forward(*args)
         return output, tuple(args[-5:])
     if name == "paged_gqa_f16_reduction":
-        from ..corpus.cpu.baselines.pytorch.cpu_runtime import _paged_gqa_decode
+        from ..references.pytorch_cpu import _paged_gqa_decode
 
         return _paged_gqa_decode(*args[:6], args[-1]).half()
     if name == "fused_linear_cross_entropy":
@@ -148,7 +161,7 @@ def register(suite):
             factory="intent_bench.workloads.advanced:build",
             argument=name,
             tags=(wname,),
-            implementations=["intent:mojo"],
+            implementations=[],
             oracle=f"intent_bench.workloads.advanced:reference({name})",
         )
 
@@ -157,14 +170,7 @@ def build(name):
     if name not in NAMES:
         raise KeyError(name)
     wname = "advanced/" + name
-
-    def intent_prepare(case, args, env):
-        from ..implementations.advanced_intent import prepare
-
-        return prepare(name, args, env)
-
     impls = provider_implementations(wname)
-    impls["intent:mojo"] = Implementation("intent:mojo", intent_prepare)
     return Workload(
         wname,
         [Case("small", {"size": 16}), Case("medium", {"size": 128})],

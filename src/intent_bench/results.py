@@ -91,7 +91,19 @@ def _cells(row, with_throughput, with_baseline):
 
 def table(results):
     lines = []
-    for key, rows in _groups(results).items():
+    materialized = [record(r) for r in results]
+    warned_rows = [
+        r
+        for r in materialized
+        if isinstance((r.get("metadata") or {}).get("contention"), dict)
+        and (r.get("metadata") or {})["contention"].get("warn")
+    ]
+    if warned_rows:
+        lines.append(
+            f"WARNING [contention]: {len(warned_rows)} measurement(s) observed device occupancy "
+            "or sample dispersion (advisory warning; results retained)."
+        )
+    for key, rows in _groups(materialized).items():
         with_throughput = any(throughput(row)[0] is not None for row in rows)
         with_baseline = any(row.get("baseline") for row in rows)
         lines.append(" / ".join(part for part in key if part))
@@ -105,6 +117,9 @@ def table(results):
                 lines.append("  " + row["error"].splitlines()[0][:500])
             elif verdict and row.get("median_ms") is None and verdict.get("summary"):
                 lines.append("  " + verdict["summary"][:500])
+            contention = (row.get("metadata") or {}).get("contention")
+            if isinstance(contention, dict) and contention.get("warn"):
+                lines.append("  contention_warning: " + str(contention.get("summary") or "dispersion/occupancy"))
             scaling = (row.get("metadata") or {}).get("size_scaling")
             if isinstance(scaling, dict) and scaling.get("flagged"):
                 lines.append("  size_scaling: " + scaling.get("note", ""))
@@ -137,8 +152,15 @@ def compare(before, after):
     changes = []
     for identity in dict.fromkeys([*left, *right]):
         old, new = left.get(identity), right.get(identity)
-        valid = bool(old and new and old["correctness"] == new["correctness"] == "passed"
-                     and old["median_ms"] and new["median_ms"])
+        valid = bool(
+            old
+            and new
+            and old["correctness"] == new["correctness"] == "passed"
+            and old.get("status", "passed") == "passed"
+            and new.get("status", "passed") == "passed"
+            and old["median_ms"]
+            and new["median_ms"]
+        )
         changes.append({"workload": identity[0], "case": identity[1], "implementation": identity[2],
                         "change": "added" if old is None else "removed" if new is None else "measured",
                         "before_ms": old.get("median_ms") if old else None,

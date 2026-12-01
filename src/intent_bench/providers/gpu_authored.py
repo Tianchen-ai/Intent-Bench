@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import partial
 
-from compilerinfra_bench import ProviderClaim, ReferenceProvider, attach_device_call
+from compilerinfra_bench import ProviderClaim, ReferenceProvider, SemanticTier, attach_device_call
 
 from ..model import EnvironmentUnavailable, PreparedCall
 from ._common import program_claim
@@ -52,8 +52,8 @@ def _prepare_elementwise_gpu(name: str, impl: str, case, inputs, env):
 
 def _prepare_group7_gpu(name: str, impl: str, case, data, env):
     import torch
-    from ..corpus import PROJECT_ROOT
-    from ..corpus._common.loading import load_module
+    from ..source_support import PACKAGE_ROOT as PROJECT_ROOT
+    from ..source_support import load_module
     from ..exits import resolve_backend_device
     from ..implementations.context import Context
     from ..source_support import tilegym_source
@@ -68,7 +68,7 @@ def _prepare_group7_gpu(name: str, impl: str, case, data, env):
         ctx = Context(env.compiler, PROJECT_ROOT, None, "cutile", environment=env)
         module = tilegym_source(
             ctx,
-            "corpus/gpu/baselines/cutile/tilegym/attention/sliding_window/swa_attention.py",
+            "references/tilegym/attention/sliding_window/swa_attention.py",
             "group7_swa",
         )
 
@@ -92,7 +92,7 @@ def _prepare_group7_gpu(name: str, impl: str, case, data, env):
         ctx = Context(env.compiler, PROJECT_ROOT, None, "cutile", environment=env)
         module = tilegym_source(
             ctx,
-            "corpus/gpu/baselines/cutile/tilegym/attention/dense/attention.py",
+            "references/tilegym/attention/dense/attention.py",
             "group7_fmha_variant",
         )
 
@@ -114,7 +114,7 @@ def _prepare_group7_gpu(name: str, impl: str, case, data, env):
         targets_i64 = targets.to(torch.int64)
         runtime = load_module(
             PROJECT_ROOT
-            / "corpus/gpu/baselines/triton/liger-kernel/loss/cross_entropy/cross_entropy_runtime.py",
+            / "references/liger-kernel/loss/cross_entropy/cross_entropy_runtime.py",
             "group7_liger_cross_entropy",
         )
         source = runtime.source
@@ -168,6 +168,96 @@ def _prepare_group7_gpu(name: str, impl: str, case, data, env):
             )
         )
 
+    if name == "grouped_flash_decode" and impl == "cutile":
+        from ..source_support import functional_launch
+
+        q, k, v, scale = args
+        ctx = Context(env.compiler, PROJECT_ROOT, None, "cutile", environment=env)
+        module = tilegym_source(
+            ctx,
+            "references/tilegym/attention/flash_decode/flash_decode.py",
+            "grouped_flash_decode",
+            needs_utils=True,
+            needs_splitk=True,
+        )
+        call = functional_launch(lambda: module.fmha_decode(q, k, v, scale, kv_len_per_split=256))
+        call.device = device
+        call.owners = (args, module)
+        call.metadata["library"] = "NVIDIA TileGym fmha_decode"
+        return attach_device_call(call)
+
+    if name == "flash_attention_backward" and impl == "triton":
+        from ..source_support import functional_launch
+
+        q, k, v, output, grad_output, lse, _scale = args
+        root = PROJECT_ROOT / "references/meta-applied-ai"
+        runtime = load_module(root / "support/runtime.py", "intent_v2_triton_flash_backward_runtime")
+        source_module = runtime.load_source(
+            root / "attention/flash_backward/flash_backward.py",
+            "intent_v2_triton_flash_backward_source",
+        )
+        call = functional_launch(lambda: source_module.flash_bwd(q, k, v, output, lse, grad_output))
+        call.device = device
+        call.owners = (args, source_module)
+        call.metadata["library"] = "Meta Applied AI Triton flash_bwd"
+        return attach_device_call(call)
+
+    if name == "fused_add_rms_norm" and impl == "triton":
+        from ..source_support import functional_launch
+
+        runtime = load_module(
+            PROJECT_ROOT / "references/liger-kernel/normalization/fused_add_rms_norm/fused_add_rms_norm_runtime.py",
+            "intent_v2_triton_fused_add_rms_norm",
+        )
+        call = functional_launch(lambda: runtime.upstream(args))
+        call.device = device
+        call.owners = (args, runtime)
+        call.metadata["library"] = "Liger fused_add_rms_norm"
+        return attach_device_call(call)
+
+    if name == "moe_expert_projection" and impl == "triton":
+        x, offsets, routes, weight = args
+        tokens, _hidden = x.shape
+        experts, output, _ = weight.shape
+        topk = routes.numel() // tokens
+        counts = (offsets[1:] - offsets[:-1]).long()
+        flat = torch.empty_like(routes)
+        flat[routes.long()] = torch.repeat_interleave(
+            torch.arange(experts, device=device, dtype=torch.int32), counts
+        )
+        ids = flat.reshape(tokens, topk)
+        projection_runtime = load_module(
+            PROJECT_ROOT / "references/meta-applied-ai/moe/support/projection_runtime.py",
+            "intent_v2_triton_moe_projection_runtime",
+        )
+        runtime = projection_runtime._runtime_module()
+        config = {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}
+        source_module = runtime.load_source(
+            PROJECT_ROOT / "references/meta-applied-ai/moe/grouped/v0_moe_fused.py",
+            "intent_v2_triton_moe_grouped_source",
+            stub_vllm=True,
+        )
+        sorted_ids, expert_ids, padded = projection_runtime._balanced_metadata(
+            ids, config["BLOCK_SIZE_M"], experts
+        )
+        routed_weight = torch.full((tokens, topk), 0.5, device=device, dtype=torch.float32)
+        source_output = torch.zeros((tokens, topk, output), device=device, dtype=torch.bfloat16)
+
+        def launch():
+            source_module.invoke_fused_moe_kernel(
+                x, weight, source_output, routed_weight, ids, sorted_ids, expert_ids, padded, False, topk, config
+            )
+
+        return attach_device_call(
+            PreparedCall(
+                launch,
+                lambda: source_output,
+                device=device,
+                owners=(args, ids, sorted_ids, expert_ids, padded, routed_weight, source_output, source_module),
+                metadata={"library": "Meta Applied AI grouped fused MoE Triton kernel"},
+            )
+        )
+
     raise KeyError((name, impl))
 
 
@@ -179,7 +269,28 @@ PROVIDER = ReferenceProvider(
         "cutile": "Native cuTile implementation.",
     },
     claims=(
-        *(program_claim(name, "triton", ("cuda",), desc) for name, desc in _PROGRAM_TRITON),
+        *(
+            program_claim(
+                name,
+                "triton",
+                ("cuda",),
+                desc,
+                semantic_tiers=(
+                    (
+                        SemanticTier(
+                            tier="welford",
+                            implementation="triton",
+                            device_kinds=("cuda",),
+                            scoreboard_primary=False,
+                            note="Centered variance; author program explicitly specifies raw moments E[x^2]-E[x]^2",
+                        ),
+                    )
+                    if name == "layer_norm"
+                    else ()
+                ),
+            )
+            for name, desc in _PROGRAM_TRITON
+        ),
         *(program_claim(name, "cutile", ("cuda",), desc) for name, desc in _PROGRAM_CUTILE),
         ProviderClaim(
             tag="group7/sliding_window_attention",
@@ -198,6 +309,30 @@ PROVIDER = ReferenceProvider(
             implementation="triton",
             device_kinds=("cuda",),
             prepare=partial(_prepare_group7_gpu, "cross_entropy", "triton"),
+        ),
+        ProviderClaim(
+            tag="corpus/cutile/grouped_flash_decode",
+            implementation="cutile",
+            device_kinds=("cuda",),
+            prepare=partial(_prepare_group7_gpu, "grouped_flash_decode", "cutile"),
+        ),
+        ProviderClaim(
+            tag="corpus/triton/flash_attention_backward",
+            implementation="triton",
+            device_kinds=("cuda",),
+            prepare=partial(_prepare_group7_gpu, "flash_attention_backward", "triton"),
+        ),
+        ProviderClaim(
+            tag="corpus/triton/fused_add_rms_norm",
+            implementation="triton",
+            device_kinds=("cuda",),
+            prepare=partial(_prepare_group7_gpu, "fused_add_rms_norm", "triton"),
+        ),
+        ProviderClaim(
+            tag="corpus/triton/moe_expert_projection",
+            implementation="triton",
+            device_kinds=("cuda",),
+            prepare=partial(_prepare_group7_gpu, "moe_expert_projection", "triton"),
         ),
         ProviderClaim(
             tag="softmax",

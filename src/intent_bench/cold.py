@@ -28,7 +28,7 @@ def compiler_events(request):
             candidate_count=0,
             instrumentation="prebuilt operator library; native measurement wrapper excluded",
         )
-    if impl == "intent:mojo":
+    if impl == "intent-v2:mojo":
         yield report
         root = Path(report["cache_root"])
         for timing in sorted(
@@ -49,7 +49,7 @@ def compiler_events(request):
             instrumentation="Mojo native compiler command logs in empty per-case cache",
         )
         return
-    if "triton" not in impl and impl != "intent:weft":
+    if "triton" not in impl and impl != "intent-v2:weft":
         yield report
         return
     from triton import knobs
@@ -84,7 +84,7 @@ def compiler_events(request):
             compile_events=len(report["rows"]),
             instrumentation="Triton compilation listener",
         )
-        if impl == "intent:weft":
+        if impl == "intent-v2:weft":
             report["host_builds"] = [
                 {"compiler_ms": 1000 * float(t.read_text()), "cache_hit": False}
                 for t in Path(report["cache_root"]).glob(

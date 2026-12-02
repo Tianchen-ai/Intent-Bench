@@ -22,7 +22,7 @@ def bind(entry,tensors,scalars,outputs,env):
     call=prepare_source(Path(__file__).parents[1]/'native/advanced.mojo',entry,declarations,target,tuple(arguments),required_workers=None)
     metadata={'native_language':'Mojo','workers':env.threads}
     return PreparedCall(call.launch,lambda:outputs[0] if len(outputs)==1 else tuple(outputs),
-                        native_measure=lambda settings:sample_timer(call,settings,lambda:None,metadata=metadata),
+                        native_measure=lambda settings:sample_timer(call,settings,None,metadata=metadata),
                         timing='cpu_native_monotonic',metadata=metadata)
 
 

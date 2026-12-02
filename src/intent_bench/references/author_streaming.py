@@ -13,6 +13,19 @@ def prepare(name, implementation, arguments, environment):
         from .aten_rows import row_attention
         run = lambda: row_attention("causal", *arguments)
         library = "ATen causal grouped attention with BF16 unnormalized weights"
+    elif implementation == "torch" and name in {"paged_decode", "causal_linear_attention", "gated_delta"}:
+        if name == "paged_decode":
+            from .aten_rows import vectorized_paged_gqa
+            run = lambda: vectorized_paged_gqa(*arguments)
+            library = "ATen batched paged GQA decode"
+        elif name == "causal_linear_attention":
+            from ..references import pytorch_cpu as cpu_runtime
+            run = lambda: cpu_runtime.causal_linear_attention_f32(*arguments)
+            library = "ATen chunked causal linear attention"
+        else:
+            from ..references import pytorch_cpu as cpu_runtime
+            run = lambda: cpu_runtime.gated_delta_chunk_f32(*arguments)
+            library = "ATen WY-chunked gated delta"
     elif implementation == "aten:source" and name == "gated_delta":
         from ..references import pytorch_cpu as cpu_runtime
         q, k, v, gate, beta, scale = arguments

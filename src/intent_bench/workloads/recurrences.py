@@ -9,6 +9,7 @@ from ._domain_common import (
     build_domain_workload,
     domain_spec,
     register_domain,
+    wrap_array,
 )
 
 SPECS = {
@@ -26,8 +27,6 @@ def register(suite):
 
 
 def _inputs(name, case, seed):
-    import torch
-
     p = case.parameters
     rng = np.random.default_rng(seed)
     if name == "selective_state_scan":
@@ -36,9 +35,9 @@ def _inputs(name, case, seed):
         decay = 0.9 + 0.09 * rng.random((b, length), dtype=np.float32)
         drive = rng.standard_normal((b, length), dtype=np.float32) * 0.05
         return (
-            torch.from_numpy(x),
-            torch.from_numpy(decay),
-            torch.from_numpy(drive),
+            wrap_array(x),
+            wrap_array(decay),
+            wrap_array(drive),
         )
     raise KeyError(name)
 

@@ -310,6 +310,7 @@ class _GgmlOperator:
         self._closed = False
         self.reference = reference
         self._keepalive: Any = None
+        self._repeat: int | None = None
 
         if operation in ("softmax", "weighted_rms_norm", "relu", "transpose", "layer_norm"):
             x = np.ascontiguousarray(_to_numpy(inputs[0]))
@@ -446,17 +447,43 @@ class _GgmlOperator:
         return weights, activation
 
     def measure(self, samples: int, warmup: int, cache: str) -> list[float]:
+        min_ms = 0.05
+        max_repeat = 65536
+        repeat = self._repeat or 1
         for _ in range(warmup):
-            self.run()
+            if self.lib.bench_measure(self.context, repeat) < 0:
+                raise RuntimeError(self.lib.bench_error().decode())
         eviction = np.empty(64 * 1024 * 1024, dtype=np.uint8) if cache == "flush" else None
         values: list[float] = []
         for _ in range(samples):
-            if eviction is not None:
-                eviction.fill(0)
-            elapsed = self.lib.bench_measure(self.context, 1)
-            if elapsed <= 0:
-                raise RuntimeError(self.lib.bench_error().decode())
-            values.append(float(elapsed))
+            if self._repeat is None:
+                while True:
+                    if eviction is not None:
+                        eviction.fill(0)
+                    elapsed = float(self.lib.bench_measure(self.context, repeat))
+                    if elapsed < 0:
+                        raise RuntimeError(self.lib.bench_error().decode())
+                    if elapsed > 0 and elapsed * repeat >= min_ms:
+                        self._repeat = repeat
+                        break
+                    if repeat >= max_repeat:
+                        if elapsed <= 0:
+                            raise RuntimeError("ggml timer returned non-positive duration")
+                        self._repeat = repeat
+                        break
+                    repeat = min(
+                        max_repeat,
+                        repeat * 2 if elapsed <= 0 else max(repeat * 2, int(min_ms / elapsed) + 1),
+                    )
+            else:
+                if eviction is not None:
+                    eviction.fill(0)
+                elapsed = float(self.lib.bench_measure(self.context, repeat))
+                if elapsed < 0:
+                    raise RuntimeError(self.lib.bench_error().decode())
+                if elapsed <= 0:
+                    raise RuntimeError("ggml timer returned non-positive duration")
+            values.append(elapsed)
         return values
 
     def close(self) -> None:
@@ -563,7 +590,10 @@ def ggml(name, case, inputs, env, *, reference: bool = False):
 
     def measure(settings):
         metadata["cache_policy"] = "flush_cpu_64m" if settings.cache == "flush" else "warm"
-        return op.measure(samples=settings.samples, warmup=settings.warmup, cache=settings.cache)
+        samples = op.measure(samples=settings.samples, warmup=settings.warmup, cache=settings.cache)
+        if op._repeat and op._repeat > 1:
+            metadata["timer_repeat"] = op._repeat
+        return samples
 
     return PreparedCall(
         op.run,

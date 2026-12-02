@@ -67,9 +67,12 @@ def _q4_reference(values, env, implementation):
         get_output = raw_call.result
         call = replace(raw_call, result=lambda: get_output().reshape(-1))
     elif implementation == "oracle":
-        import torch
+        try:
+            import torch
 
-        fp64 = torch.empty((), dtype=torch.float32).dtype == torch.float64
+            fp64 = torch is not None and torch.empty((), dtype=torch.float32).dtype == torch.float64
+        except ImportError:
+            fp64 = False
         call = PreparedCall(
             lambda: None,
             lambda fp64=fp64: q4_projection_reference(weights_np, activation_np, fp64=fp64),
@@ -83,12 +86,27 @@ def _q4_reference(values, env, implementation):
 
 
 def prepare_program_reference(name, values, env, implementation="torch", *, allow_subnormal_ftz=False):
+    if implementation != "oracle" and getattr(env, "device", "").startswith("mlu"):
+        from ..mlu_capabilities import check_mlu_reference_capability
+
+        check_mlu_reference_capability(
+            "program/" + name,
+            implementation=implementation,
+            device=env.device,
+            env=env,
+            inputs=values,
+        )
     if implementation == "inductor" and name != "q4_projection":
         import torch
         from ..providers._common import attach_inductor_warmup, compile_with_inductor
         from ..providers.torch_aten import _PROGRAM_ATEN_SOURCE
 
-        base_impl = "aten:source" if name in _PROGRAM_ATEN_SOURCE else "torch"
+        _VECTORIZED_INDUCTOR_TORCH = {"paged_decode", "causal_linear_attention", "gated_delta"}
+        base_impl = (
+            "torch"
+            if name in _VECTORIZED_INDUCTOR_TORCH
+            else ("aten:source" if name in _PROGRAM_ATEN_SOURCE else "torch")
+        )
         if env.device in ("cpu", "auto"):
             torch.set_num_threads(env.threads)
         call = prepare_program_reference(
@@ -229,7 +247,7 @@ def prepare_program_reference(name, values, env, implementation="torch", *, allo
                 timing="cpu_native_monotonic",
                 owners=native,
                 metadata=metadata,
-                native_measure=lambda settings: sample_timer(native, settings, lambda: None, metadata=metadata),
+                native_measure=lambda settings: sample_timer(native, settings, None, metadata=metadata),
             )
             call = bind_call(c)
     elif name in {"csr_spmv", "ragged_gemm", "int8_gemm", "causal_convolution", "moe_alignment", "nonzero"}:

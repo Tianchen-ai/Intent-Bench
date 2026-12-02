@@ -49,6 +49,9 @@ _PROGRAM_TORCH = (
     ("csr_spmv", "ATen/cuSPARSE CSR matrix-vector product"),
     ("int8_gemm", "ATen/cuBLAS INT8 GEMM with INT32 bias addition"),
     ("fp8_gemm", "ATen scale decoding and cuBLAS FP32 GEMM; all conversions included"),
+    ("paged_decode", "ATen batched paged GQA decode"),
+    ("causal_linear_attention", "ATen chunked causal linear attention"),
+    ("gated_delta", "ATen WY-chunked gated delta"),
 )
 
 _PROGRAM_ATEN_CPU_OVERRIDES = {
@@ -251,9 +254,18 @@ def _prepare_layer_norm_backward_cpu(case, data, env):
 
 def _prepare_layer_norm_backward_device(case, data, env):
     import torch
+    from ..mlu_capabilities import check_mlu_reference_capability
 
     device = env.device
     if device.startswith("mlu:"):
+        check_mlu_reference_capability(
+            "corpus/mojo/layer_norm_backward",
+            implementation="aten:accelerator",
+            device=device,
+            env=env,
+            inputs=data,
+            case=case,
+        )
         import torch_mlu  # noqa: F401
     elif not device.startswith("cuda"):
         raise EnvironmentUnavailable("the native accelerator implementation requires a CUDA or MLU device")
@@ -315,6 +327,22 @@ def _prepare_aten_row(name: str, cpu_mode: str, case, data, env):
         raise EnvironmentUnavailable(f"reference does not target {device}")
     if cpu:
         torch.set_num_threads(env.threads)
+    impl_label = (
+        "aten:source"
+        if cpu_mode == "source"
+        else ("aten:cpu" if cpu_mode == "cpu" else "aten:accelerator")
+    )
+    if device.startswith("mlu"):
+        from ..mlu_capabilities import check_mlu_reference_capability
+
+        check_mlu_reference_capability(
+            name,
+            implementation=impl_label,
+            device=device,
+            env=env,
+            inputs=data,
+            case=case,
+        )
     if device.startswith("mlu:"):
         import torch_mlu  # noqa: F401
 
@@ -328,11 +356,14 @@ def _prepare_aten_row(name: str, cpu_mode: str, case, data, env):
 
     def move(x):
         if isinstance(x, torch.Tensor):
+            if device.startswith("mlu") and x.dtype == torch.bfloat16:
+                return x.contiguous().view(torch.int16).to(device).view(torch.bfloat16)
             return x.to(device)
         if not hasattr(x, "shape"):
             return x
         if x.dtype.name == "bfloat16":
-            return torch.from_numpy(x.view("uint16")).view(torch.bfloat16).to(device)
+            raw_i16 = torch.from_numpy(x.view("uint16")).to(torch.int16)
+            return raw_i16.to(device).view(torch.bfloat16)
         return torch.as_tensor(x, device=device)
 
     moved = tuple(move(x) for x in args)
@@ -358,6 +389,15 @@ def _prepare_aten_row(name: str, cpu_mode: str, case, data, env):
     call = attach_device_call(call)
     if device.startswith("cuda"):
         call.result = lambda: map_leaves(state["output"], lambda x: x.cpu())
+    elif device.startswith("mlu"):
+        call.result = lambda: map_leaves(
+            state["output"],
+            lambda x: (
+                x.contiguous().view(torch.int16).cpu().view(torch.bfloat16)
+                if isinstance(x, torch.Tensor) and x.dtype == torch.bfloat16
+                else (x.cpu() if isinstance(x, torch.Tensor) else x)
+            ),
+        )
     return call
 
 
@@ -396,16 +436,14 @@ def _prepare_flash_cpu_backward(case, data, env):
 
 
 _SEMANTIC_TIERS_BY_TAG: dict[tuple[str, str], tuple[SemanticTier, ...]] = {
-    ("group7/attention_unscaled_max", "aten:source"): (
+    ("group7/attention_unscaled_max", "aten:cpu"): (
         SemanticTier(
             tier="default",
-            implementation="aten:source",
+            implementation="aten:cpu",
             device_kinds=("cpu",),
             scoreboard_primary=True,
-            note="Author unscaled-max FP32 weight exp and BF16 P rounding",
+            note="ATen CPU SDPA; eligibility determined by numerical verification",
         ),
-    ),
-    ("group7/attention_unscaled_max", "aten:cpu"): (
         SemanticTier(
             tier="sdpa",
             implementation="aten:cpu",
@@ -418,16 +456,14 @@ _SEMANTIC_TIERS_BY_TAG: dict[tuple[str, str], tuple[SemanticTier, ...]] = {
             note="Explicit approximate weight exp variant paired with ATen CPU SDPA",
         ),
     ),
-    ("group7/alibi_attention", "aten:source"): (
+    ("group7/alibi_attention", "aten:cpu"): (
         SemanticTier(
             tier="default",
-            implementation="aten:source",
+            implementation="aten:cpu",
             device_kinds=("cpu",),
             scoreboard_primary=True,
-            note="Author FP32 additive ALiBi bias, exp2(approximate=True), and BF16 P rounding",
+            note="ATen CPU SDPA receiving the same FP32 causal ALiBi bias",
         ),
-    ),
-    ("group7/alibi_attention", "aten:cpu"): (
         SemanticTier(
             tier="sdpa",
             implementation="aten:cpu",
@@ -437,16 +473,14 @@ _SEMANTIC_TIERS_BY_TAG: dict[tuple[str, str], tuple[SemanticTier, ...]] = {
             note="ATen CPU SDPA receiving the same FP32 causal ALiBi bias",
         ),
     ),
-    ("group7/sliding_window_attention", "aten:source"): (
+    ("group7/sliding_window_attention", "aten:cpu"): (
         SemanticTier(
             tier="default",
-            implementation="aten:source",
+            implementation="aten:cpu",
             device_kinds=("cpu",),
             scoreboard_primary=True,
-            note="Author causal sliding-window exp2(approximate=True) and FP16 P rounding",
+            note="ATen CPU SDPA with causal sliding-window mask",
         ),
-    ),
-    ("group7/sliding_window_attention", "aten:cpu"): (
         SemanticTier(
             tier="sdpa",
             implementation="aten:cpu",
@@ -455,16 +489,14 @@ _SEMANTIC_TIERS_BY_TAG: dict[tuple[str, str], tuple[SemanticTier, ...]] = {
             note="ATen CPU SDPA with causal sliding-window mask",
         ),
     ),
-    ("corpus/triton/flash_attention_backward", "aten:cpu"): (
+    ("corpus/triton/flash_attention_backward", "aten:sdpa"): (
         SemanticTier(
             tier="default",
-            implementation="aten:cpu",
+            implementation="aten:sdpa",
             device_kinds=("cpu",),
             scoreboard_primary=True,
-            note="Tile-wise base-2 LSE backward matching authored P/dS FP16 rounding and post-accumulation scale",
+            note="ATen _scaled_dot_product_flash_attention_for_cpu_backward with natural-log LSE",
         ),
-    ),
-    ("corpus/triton/flash_attention_backward", "aten:sdpa"): (
         SemanticTier(
             tier="sdpa",
             implementation="aten:sdpa",
@@ -493,25 +525,14 @@ _SEMANTIC_TIERS_BY_TAG: dict[tuple[str, str], tuple[SemanticTier, ...]] = {
             note="Native BF16 AMX batched GEMM under explicit allow_subnormal_ftz variant",
         ),
     ),
-    ("group7/retention_recurrence", "torch"): (
-        SemanticTier(
-            tier="parallel_decay",
-            implementation="torch",
-            device_kinds=("cpu", "cuda", "mlu"),
-            scoreboard_primary=False,
-            note="Parallel decay-matrix expansion; violates author I.ordered step-by-step FP32 state overflow",
-        ),
-    ),
-    ("group7/retention_recurrence", "aten:cpu"): (
-        SemanticTier(
-            tier="parallel_decay",
-            implementation="aten:cpu",
-            device_kinds=("cpu",),
-            scoreboard_primary=False,
-            note="Parallel decay-matrix expansion; violates author I.ordered step-by-step FP32 state overflow",
-        ),
-    ),
     ("group7/attention_unscaled_max", "torch"): (
+        SemanticTier(
+            tier="default",
+            implementation="torch",
+            device_kinds=("cpu",),
+            scoreboard_primary=True,
+            note="PyTorch CPU SDPA; eligibility determined by numerical verification",
+        ),
         SemanticTier(
             tier="sdpa",
             implementation="torch",
@@ -524,25 +545,14 @@ _SEMANTIC_TIERS_BY_TAG: dict[tuple[str, str], tuple[SemanticTier, ...]] = {
             note="PyTorch CPU SDPA under explicit approximate weight exp variant",
         ),
     ),
-    ("program/layer_norm", "torch"): (
-        SemanticTier(
-            tier="welford",
-            implementation="torch",
-            device_kinds=("cpu", "cuda", "mlu"),
-            scoreboard_primary=False,
-            note="Centered Welford variance; author program explicitly specifies raw moments E[x^2]-E[x]^2",
-        ),
-    ),
-    ("program/layer_norm", "aten:cpu"): (
-        SemanticTier(
-            tier="welford",
-            implementation="aten:cpu",
-            device_kinds=("cpu",),
-            scoreboard_primary=False,
-            note="Centered Welford variance; author program explicitly specifies raw moments E[x^2]-E[x]^2",
-        ),
-    ),
     ("program/softmax", "torch"): (
+        SemanticTier(
+            tier="default",
+            implementation="torch",
+            device_kinds=("mlu",),
+            scoreboard_primary=True,
+            note="torch_mlu softmax on MLU; eligibility determined by numerical verification",
+        ),
         SemanticTier(
             tier="approximate_div",
             implementation="torch",
@@ -550,24 +560,6 @@ _SEMANTIC_TIERS_BY_TAG: dict[tuple[str, str], tuple[SemanticTier, ...]] = {
             compiler_options={"variant": "softmax_approximate_div"},
             scoreboard_primary=True,
             note="torch_mlu softmax dispatches to CNNL cnnlSoftmaxForward_v2 (measured max error 2.72 ULP, non-RN)",
-        ),
-    ),
-    ("program/softmax", "aten:source"): (
-        SemanticTier(
-            tier="default",
-            implementation="aten:source",
-            device_kinds=("mlu",),
-            scoreboard_primary=True,
-            note="Explicit FP32 exp and strict RN division composition matching author contract on MLU",
-        ),
-    ),
-    ("softmax", "aten:source"): (
-        SemanticTier(
-            tier="default",
-            implementation="aten:source",
-            device_kinds=("mlu",),
-            scoreboard_primary=True,
-            note="Explicit FP32 exp and strict RN division composition matching author contract on MLU",
         ),
     ),
 }
@@ -608,7 +600,7 @@ PROVIDER = ReferenceProvider(
             group7_claim(
                 name,
                 "torch",
-                ("cpu", "cuda") if name == "triangular_solve" else ("cpu", "cuda", "mlu"),
+                ("cpu", "cuda", "mlu"),
                 semantic_tiers=_tiers("group7/" + name, "torch"),
             )
             for name in _ALL_GROUP7
@@ -627,7 +619,7 @@ PROVIDER = ReferenceProvider(
             program_claim(
                 name,
                 "torch",
-                ("cpu", "cuda") if name == "cholesky" else ("cpu", "cuda", "mlu"),
+                ("cpu", "cuda", "mlu"),
                 desc,
                 semantic_tiers=_tiers("program/" + name, "torch"),
             )

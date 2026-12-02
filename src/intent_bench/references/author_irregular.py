@@ -23,8 +23,11 @@ def prepare(name, implementation, arguments, environment):
     elif implementation == "aten:source" and name == "ragged_gemm":
         x, offsets, weights = arguments
         def run():
-            parts = [x[offsets[i]:offsets[i+1]].float() @ w.float() for i, w in enumerate(weights)]
-            return torch.cat(parts).to(x.dtype)
+            pos = torch.arange(x.shape[0], device=x.device)
+            grp = torch.searchsorted(offsets[1:], pos, right=True)
+            all_groups = torch.matmul(x.float().unsqueeze(0), weights.float())
+            idx = grp[None, :, None].expand(1, x.shape[0], weights.shape[2])
+            return all_groups.gather(0, idx).squeeze(0).to(x.dtype)
         library = "ATen grouped FP32 matmul including dynamic group bounds"
     elif implementation == "aten:source" and name in {"causal_convolution", "nonzero"}:
         fn = cpu_runtime.causal_conv1d if name == "causal_convolution" else cpu_runtime.compact_nonzero
@@ -82,9 +85,18 @@ def prepare(name, implementation, arguments, environment):
         owners = arguments, matrix, output
         library = "ATen/cuSPARSE CSR matrix-vector product"
     elif name == "int8_gemm" and implementation == "torch":
-        if device.startswith("mlu") and not torch._C._dispatch_has_kernel_for_dispatch_key("aten::_int_mm.out","PrivateUse1"):
-            from ..model import EnvironmentUnavailable
-            raise EnvironmentUnavailable("torch_mlu _int_mm falls back to CPU on the registered MLU370")
+        if device.startswith("mlu"):
+            from ..mlu_capabilities import GAP_INT8_INT32_GEMM, check_mlu_reference_capability
+
+            check_mlu_reference_capability(
+                "program/int8_gemm",
+                implementation=implementation,
+                device=device,
+                env=environment,
+                inputs=arguments,
+            )
+            if not torch._C._dispatch_has_kernel_for_dispatch_key("aten::_int_mm.out", "PrivateUse1"):
+                raise GAP_INT8_INT32_GEMM.as_error()
         a, b, bias = arguments
         output = torch.empty((a.shape[0], b.shape[1]), dtype=torch.int32, device=device)
         def run():

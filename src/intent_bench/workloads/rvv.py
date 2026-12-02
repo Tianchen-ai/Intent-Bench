@@ -1,5 +1,9 @@
+from functools import partial
 import numpy as np
 
+from compilerinfra_bench import transfer_to_device
+
+from ..exits import resolve_backend_device, v2_exit_names, v2_implementation_names
 from ..model import Case, Implementation, Workload
 from ..providers import provider_implementations
 
@@ -12,7 +16,77 @@ def q8_reference(case, inputs):
     return q8_records(inputs[1]).ravel()
 
 
+def _resolve_rvv_v2_definition(symbol: str, env):
+    try:
+        from ..intent_examples import load_intent_examples
+
+        examples = load_intent_examples(env)
+        found = getattr(examples, symbol, None)
+        if found is not None:
+            return found
+    except FileNotFoundError:
+        pass
+
+    import intentdsl as I
+
+    if symbol == "linear_f32":
+
+        @I.kernel
+        def linear_f32(
+            x: I.In[I.f32, ("M", "K")],
+            w: I.In[I.f32, ("N", "K")],
+            out: I.Out[I.f32, ("M", "N")],
+        ):
+            out[:, :] = I.contract(x[:, :], w[:, :], axes=((1,), (1,)), acc=I.f32)
+
+        return linear_f32
+
+    if symbol == "rms_norm_f32":
+
+        @I.kernel
+        def rms_norm_f32(
+            x: I.In[I.f32, ("M", "N")],
+            out: I.Out[I.f32, ("M", "N")],
+            inv_c: I.f32,
+            eps: I.f32,
+        ):
+            for r in I.parallel(x.dim(0)):
+                u = x[r, :]
+                s = I.sum(u * u, axis=0, acc=I.f32)
+                out[r, :] = u * I.rsqrt(s * inv_c + eps)
+
+        return rms_norm_f32
+
+    if symbol == "q4_projection_batched":
+
+        @I.kernel
+        def q4_projection_batched(
+            records: I.In[I.u8, ("N", "G", 144)],
+            x: I.In[I.f32, ("M", "G", 256)],
+            out: I.Out[I.f32, ("M", "N")],
+        ):
+            packed = I.quantize_q8k(x[:, :, :])
+            out[:, :] = I.q4k_dot(records[:, :, :], packed)
+
+        return q4_projection_batched
+
+    if symbol == "q4_dot":
+
+        @I.kernel
+        def q4_dot(
+            records: I.In[I.u8, ("N", "G", 144)],
+            act: I.In[I.u8, ("G", 292)],
+            out: I.Out[I.f32, ("N",)],
+        ):
+            out[:] = I.q4k_dot(records[:, :, :], act[:, :])
+
+        return q4_dot
+
+    raise AttributeError(f"Intent examples package does not define {symbol!r}")
+
+
 def register(suite):
+    v2_impls = v2_implementation_names()
     for name in NAMES:
         wname = "rvv/" + name
         suite.register(
@@ -21,7 +95,7 @@ def register(suite):
             factory="intent_bench.workloads.rvv:build",
             argument=name,
             tags=(wname,),
-            implementations=[],
+            implementations=v2_impls,
             oracle=(
                 "intent_bench.workloads.rvv:q8_reference"
                 if name == "q8_quantize"
@@ -68,7 +142,47 @@ def build(name):
 
         return pack_q4(data, env, packed_activation=name == "q4_dot")
 
+    def prepare_v2(backend, case, data, env):
+        from ..implementations.v2_program import bind_definition
+
+        device = resolve_backend_device(env, backend, is_v2_exit=True)
+        symbol_map = {
+            "gemm": "linear_f32",
+            "rms_norm": "rms_norm_f32",
+            "q8_quantize": "q8_quantize",
+            "q4_projection": "q4_projection_batched",
+            "q4_dot": "q4_dot",
+        }
+        symbol = symbol_map[name]
+        defn = _resolve_rvv_v2_definition(symbol, env)
+        if name == "gemm":
+            weights, activations = data
+            args = (activations, weights)
+        elif name == "rms_norm":
+            args = (data[1], 1.0 / data[1].shape[-1], 1e-5)
+        elif name == "q8_quantize":
+            args = (data[1].reshape(-1, 256),)
+        elif name == "q4_projection":
+            weights, activation = data
+            args = (weights, activation.reshape(activation.shape[0], -1, 256))
+        else:
+            weights, activation = data
+            args = (weights, activation.reshape(-1, 292))
+        if device != "cpu":
+            args = tuple(transfer_to_device(x, device) if isinstance(x, np.ndarray) else x for x in args)
+        call = bind_definition(defn, backend, args, env, device, author_program=symbol)
+        if name == "q8_quantize":
+            raw_res = call.result
+            call.result = lambda: raw_res().reshape(-1)
+        elif name == "q4_dot":
+            raw_res = call.result
+            call.result = lambda: raw_res().reshape(1, -1)
+        return call
+
     impls = provider_implementations(wname)
+    for backend in v2_exit_names():
+        key = "intent-v2:" + backend
+        impls[key] = Implementation(key, partial(prepare_v2, backend))
     return Workload(
         wname,
         cases,

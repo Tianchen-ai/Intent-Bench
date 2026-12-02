@@ -275,19 +275,6 @@ PROVIDER = ReferenceProvider(
                 "triton",
                 ("cuda",),
                 desc,
-                semantic_tiers=(
-                    (
-                        SemanticTier(
-                            tier="welford",
-                            implementation="triton",
-                            device_kinds=("cuda",),
-                            scoreboard_primary=False,
-                            note="Centered variance; author program explicitly specifies raw moments E[x^2]-E[x]^2",
-                        ),
-                    )
-                    if name == "layer_norm"
-                    else ()
-                ),
             )
             for name, desc in _PROGRAM_TRITON
         ),

@@ -60,6 +60,15 @@ def v2_implementation_names(env=None) -> list[str]:
     return [f"intent-v2:{name}" for name in product_exits(env)]
 
 
+def _cuda_available() -> bool:
+    try:
+        import torch
+
+        return bool(torch is not None and torch.cuda.is_available())
+    except ImportError:
+        return False
+
+
 def resolve_backend_device(
     env,
     backend_or_impl: str | None = None,
@@ -71,9 +80,7 @@ def resolve_backend_device(
     requested = env.device
     if backend_or_impl is None:
         if requested == "auto":
-            import torch
-
-            return "cuda:0" if torch.cuda.is_available() else "cpu"
+            return "cuda:0" if _cuda_available() else "cpu"
         return requested
 
     if backend_or_impl.startswith("intent-v2:") or is_v2_exit:
@@ -100,9 +107,7 @@ def resolve_backend_device(
         return device
     if kinds:
         if requested == "auto":
-            import torch
-
-            if "cuda" in kinds and torch.cuda.is_available():
+            if "cuda" in kinds and _cuda_available():
                 return "cuda:0"
             return "cpu" if "cpu" in kinds else f"{kinds[0]}:0"
         req_kind = requested.rsplit("/", 1)[-1].split(":", 1)[0]
@@ -112,7 +117,5 @@ def resolve_backend_device(
         return requested
 
     if requested == "auto":
-        import torch
-
-        return "cuda:0" if torch.cuda.is_available() else "cpu"
+        return "cuda:0" if _cuda_available() else "cpu"
     return requested

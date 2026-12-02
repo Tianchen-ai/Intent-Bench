@@ -18,6 +18,13 @@ _SOFTMAX_NOTE = (
 
 _PROGRAM_SOFTMAX_TIERS = (
     SemanticTier(
+        tier="default",
+        implementation="cnnl",
+        device_kinds=("mlu",),
+        scoreboard_primary=True,
+        note="Native CNNL softmax on MLU; eligibility determined by numerical verification",
+    ),
+    SemanticTier(
         tier="approximate_div",
         implementation="cnnl",
         device_kinds=("mlu",),
@@ -28,6 +35,13 @@ _PROGRAM_SOFTMAX_TIERS = (
 )
 
 _ROW_SOFTMAX_TIERS = (
+    SemanticTier(
+        tier="default",
+        implementation="cnnl",
+        device_kinds=("mlu",),
+        scoreboard_primary=True,
+        note="Native CNNL softmax on MLU; eligibility determined by numerical verification",
+    ),
     SemanticTier(
         tier="approximate_div",
         implementation="cnnl",
@@ -69,6 +83,61 @@ def _prepare_row_cnnl(name: str, case, inputs, env):
     )
 
 
+def _prepare_moe_expert_projection_cnnl(case, inputs, env):
+    if not env.device.startswith("mlu"):
+        raise EnvironmentUnavailable("cnnl requires a local MLU")
+    import numpy as np
+    import torch
+    import torch_mlu  # noqa: F401
+    from ..implementations.cnnl_rows import MoeExpertProjectionOperator
+
+    raw_args = getattr(inputs, "arguments", inputs)
+    stream = torch.mlu.current_stream(env.device)
+
+    def _to_mlu(v):
+        if isinstance(v, torch.Tensor):
+            if v.dtype == torch.bfloat16:
+                return v.contiguous().view(torch.int16).to(env.device).view(torch.bfloat16)
+            return v.to(env.device)
+        if isinstance(v, np.ndarray):
+            if v.dtype.name == "bfloat16":
+                return (
+                    torch.from_numpy(v.view("uint16"))
+                    .to(torch.int16)
+                    .to(env.device)
+                    .view(torch.bfloat16)
+                )
+            return torch.from_numpy(v).to(env.device)
+        return v
+
+    args = tuple(_to_mlu(v) for v in raw_args)
+    operation = MoeExpertProjectionOperator(args, stream)
+    metadata = {
+        "cold_compile": dict(
+            candidate_count=0,
+            rows=[],
+            library=operation.api,
+            native_compile_seconds=operation.compile_seconds,
+        ),
+        "library": operation.api,
+        "scope_note": (
+            "Native MLU CNNL UINT16 embedding gather + BF16 cnnlMatMul_v2 (FP32 compute) "
+            "+ raw integer scatter without BF16 cast/elementwise kernels."
+        ),
+    }
+    return PreparedCall(
+        operation.launch,
+        operation.result_cpu,
+        close=operation.close,
+        synchronize=stream.synchronize,
+        native_measure=lambda s: cnrt_timer(operation.launch, stream, s),
+        timing="cnrt_notifier",
+        device=env.device,
+        owners=operation.owners,
+        metadata=metadata,
+    )
+
+
 def _prepare_mlu_native(name: str, case, arrays, env):
     from ..implementations.native_libraries import cnnl
 
@@ -101,6 +170,13 @@ PROVIDER = ReferenceProvider(
             implementation="cnnl",
             device_kinds=("mlu",),
             prepare=partial(_prepare_row_cnnl, "weighted_rms_norm"),
+        ),
+        ProviderClaim(
+            tag="corpus/triton/moe_expert_projection",
+            implementation="cnnl",
+            device_kinds=("mlu",),
+            prepare=_prepare_moe_expert_projection_cnnl,
+            description="CNNL UINT16 gather + native BF16 MatMul + raw integer scatter",
         ),
         *(
             ProviderClaim(

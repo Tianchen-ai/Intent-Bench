@@ -41,21 +41,61 @@ def domain_spec(
     }
 
 
-def bf16_tensor(rng, shape, scale=1.0):
+def has_torch() -> bool:
+    try:
+        import torch
+
+        return torch is not None
+    except ImportError:
+        return False
+
+
+def wrap_array(arr: np.ndarray):
+    arr = np.ascontiguousarray(arr)
+    if has_torch():
+        import torch
+
+        return torch.from_numpy(arr)
+    return arr
+
+
+def to_torch_data(data):
     import torch
 
+    def conv(x):
+        if not isinstance(x, np.ndarray):
+            return x
+        c = np.ascontiguousarray(x)
+        if c.dtype.name == "bfloat16":
+            return torch.from_numpy(c.view(np.uint16)).view(torch.bfloat16).clone()
+        return torch.from_numpy(c)
+
+    return tuple(conv(v) for v in data)
+
+
+def bf16_tensor(rng, shape, scale=1.0, bias=0.0):
     arr = rng.standard_normal(shape, dtype=np.float32) * scale
-    return torch.from_numpy(arr).to(torch.bfloat16)
+    if has_torch():
+        import torch
+
+        t = torch.from_numpy(arr).to(torch.bfloat16)
+        return t + bias if bias else t
+    import ml_dtypes
+
+    out = np.ascontiguousarray(arr.astype(ml_dtypes.bfloat16))
+    return np.ascontiguousarray(out + ml_dtypes.bfloat16(bias)) if bias else out
 
 
 def f16_tensor(rng, shape, scale=1.0):
-    import torch
-
     arr = (rng.standard_normal(shape, dtype=np.float32) * scale).astype(np.float16)
-    return torch.from_numpy(arr)
+    return wrap_array(arr)
 
 
 def transfer_tensors(args, device):
+    if device == "cpu" and not has_torch():
+        return tuple(
+            np.ascontiguousarray(x) if isinstance(x, np.ndarray) else x for x in args
+        )
     import torch
 
     moved = transfer_to_device(args, device)
@@ -95,7 +135,9 @@ def build_domain_workload(
     cfg = specs[name]
     wname = cfg.get("workload_id") or name
     all_tags = (wname, *cfg.get("tags", ()))
-    oracle_bound = partial(oracle_fn, name)
+
+    def oracle_bound(case, data):
+        return oracle_fn(name, case, to_torch_data(data) if has_torch() else data)
 
     def prepare_v2(impl, case, data, env):
         device = resolve_backend_device(env, impl, tags=all_tags)

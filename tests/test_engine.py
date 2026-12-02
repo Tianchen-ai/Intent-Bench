@@ -105,7 +105,7 @@ def test_latency_comparison_uses_dispersion_within_and_between_rounds():
 
 
 def test_pre_2_3_torch_without_unsigned_dtypes_and_boundary_errors(monkeypatch):
-    import torch
+    torch = pytest.importorskip("torch")
     from compilerinfra_bench import SentinelGuard, evaluate_outputs
 
     for attr in ("uint16", "uint32", "uint64", "float8_e4m3fn"):
@@ -368,13 +368,15 @@ def test_declarative_strongest_reference_selection():
     assert by_impl["aten:cpu"] == "eager"
     assert by_impl["torch"] == "eager"
 
-    # Non-primary semantic tiers (parallel_decay on retention_recurrence, welford on program/layer_norm) stay excluded.
+    # Fast same-device mature baselines participate openly on default tier; numerical verification decides eligibility.
     ret_cuda = {c["implementation"] for c in scoreboard_candidates_for("group7/retention_recurrence", device_kind="cuda")}
-    assert "torch" not in ret_cuda
-    assert {"aten:source", "inductor"}.issubset(ret_cuda)
+    assert {"torch", "aten:source", "inductor"}.issubset(ret_cuda)
     ln_cpu = {c["implementation"] for c in scoreboard_candidates_for("program/layer_norm", device_kind="cpu")}
-    assert "torch" not in ln_cpu and "ggml" not in ln_cpu and "aten:cpu" not in ln_cpu
-    assert {"mojo", "aten:source", "inductor"}.issubset(ln_cpu)
+    assert {"torch", "ggml", "aten:cpu", "mojo", "aten:source", "inductor"}.issubset(ln_cpu)
+    ln_cuda = {c["implementation"] for c in scoreboard_candidates_for("program/layer_norm", device_kind="cuda")}
+    assert {"torch", "triton", "aten:source", "inductor"}.issubset(ln_cuda)
+    unscaled_cpu = {c["implementation"] for c in scoreboard_candidates_for("group7/attention_unscaled_max", device_kind="cpu")}
+    assert {"inductor", "aten:cpu", "torch", "aten:source"}.issubset(unscaled_cpu)
 
     # 2. Primary baseline picks fastest across compiled/library/eager; eager stays auxiliary.
     v2_rounds = ([13000.0, 13050.0, 13100.0, 13050.0],) * 3
@@ -446,13 +448,13 @@ def test_mlu_softmax_approximate_div_tier_and_readme_sync(tmp_path):
         sync_readme_scoreboard_blocks,
     )
 
-    # 1. MLU default tier (strict RN) selects aten:source and excludes non-RN CNNL/torch.
+    # 1. MLU default tier openly exposes CNNL, torch, and aten:source; numerical check decides eligibility.
     mlu_def_row = {c["implementation"] for c in scoreboard_candidates_for("softmax", device_kind="mlu", tier="default")}
-    assert "aten:source" in mlu_def_row
-    assert "cnnl" not in mlu_def_row
+    assert {"aten:source", "cnnl"}.issubset(mlu_def_row)
     mlu_def_prog = {c["implementation"] for c in scoreboard_candidates_for("program/softmax", device_kind="mlu", tier="default")}
-    assert "aten:source" in mlu_def_prog
-    assert "cnnl" not in mlu_def_prog and "torch" not in mlu_def_prog
+    assert {"aten:source", "cnnl", "torch"}.issubset(mlu_def_prog)
+    env_def = Environment(device="mlu:0")
+    assert resolve_variant_symbol("softmax", "softmax", env=env_def, device="mlu:0") == "softmax"
 
     # 2. MLU approximate_div tier pairs CNNL with softmax_approximate_div / softmax_f32_approximate_div.
     mode_str = "归一化商 fastmath<arcp,afn>；u10 exp，IEEE 次正规数"
@@ -522,4 +524,58 @@ def test_xdg_default_output_root_and_runs_latest_symlink(tmp_path, monkeypatch):
     assert latest.is_symlink()
     assert os.readlink(latest) == f"runs/{out2.directory.name}"
     assert len(read(latest)) == 1
+
+
+def test_engine_never_overwrites_oracle_expected_with_baseline_output():
+    w = Workload(
+        "no_error_compounding",
+        [Case("scalar", {})],
+        lambda case, seed: (np.array([1.0], dtype=np.float32),),
+        {
+            "lib_base": Implementation(
+                "lib_base",
+                lambda case, inputs, env: PreparedCall(
+                    lambda: None,
+                    lambda: np.array([1.0 + 8.0e-4], dtype=np.float32),
+                ),
+            ),
+            "candidate": Implementation(
+                "candidate",
+                lambda case, inputs, env: PreparedCall(
+                    lambda: None,
+                    lambda: np.array([1.0 + 5.0e-3], dtype=np.float32),
+                ),
+            ),
+        },
+        oracle=lambda case, inputs: (
+            np.array([1.0], dtype=np.float64)
+            if inputs[0].dtype == np.float64
+            else np.array([1.0 + 1.0e-4], dtype=np.float32)
+        ),
+    )
+    results = {
+        r.implementation: r
+        for r in benchmark(
+            w,
+            implementations=["lib_base", "candidate"],
+            baseline="lib_base",
+            environment=Environment(device="cpu"),
+            measurement=Measurement(enabled=False),
+        )
+    }
+    assert results["lib_base"].status == "passed"
+    assert results["lib_base"].metadata["numerical_verdict"]["reference_source"] == "oracle"
+    assert results["candidate"].status == "numerical_failed"
+    assert results["candidate"].metadata["numerical_verdict"]["reference_source"] == "oracle"
+
+
+def test_no_provider_uses_non_primary_baseline_suppression():
+    from intent_bench.providers import providers
+
+    reg = providers()
+    for prov in reg.providers:
+        for claim in prov.claims:
+            for st in claim.semantic_tiers:
+                assert st.scoreboard_primary, f"{prov.name}:{claim.tag}:{claim.implementation}:{st.tier}"
+
 

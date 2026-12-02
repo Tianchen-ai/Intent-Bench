@@ -127,6 +127,14 @@ def format_scoreboard_row(
         med_only = "快" if selection.ratio < 0.95 else ("慢" if selection.ratio > 1.05 else "平")
     else:
         med_only = ""
+    resolved_reason = reason
+    resolved_detail = detail
+    if selection.classification == "unpaired" and not resolved_reason and not resolved_detail:
+        from .mlu_capabilities import infer_unpaired_capability_reason
+
+        inferred = infer_unpaired_capability_reason(device=device, workload=workload, case=case)
+        if inferred is not None:
+            resolved_reason, resolved_detail = inferred
     return {
         "device": device,
         "exit": exit_name,
@@ -144,8 +152,8 @@ def format_scoreboard_row(
         "inductor_status": selection.compiled_status,
         "inductor_us": "" if selection.compiled_us is None else selection.compiled_us,
         "inductor_note": selection.compiled_note,
-        "reason": reason if selection.classification == "unpaired" else "",
-        "detail": detail if selection.classification == "unpaired" else "",
+        "reason": resolved_reason if selection.classification == "unpaired" else "",
+        "detail": resolved_detail if selection.classification == "unpaired" else "",
         "other_contract": other_contract,
         "other_us": other_us,
         "default_v2_us": prev.get("default_v2_us") or selection.v2_us,

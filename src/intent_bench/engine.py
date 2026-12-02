@@ -275,16 +275,8 @@ def _benchmark_impl(
             except Exception as error:
                 oracle_error = error
 
-        # Execute the library baseline first when present so same-semantics comparison rows
-        # use the corresponding library kernel output as the case-dtype reference.
-        ordered_indices = list(range(len(selected)))
-        if baseline is not None and not baseline.startswith("intent"):
-            ordered_indices.sort(key=lambda idx: 0 if selected[idx].name == baseline else 1)
-
         indexed_results: dict[int, Result] = {}
-        baseline_reference_output = None
-        for impl_index in ordered_indices:
-            impl = selected[impl_index]
+        for impl_index, impl in enumerate(selected):
             row = Result(
                 workload.name,
                 workload.family,
@@ -386,14 +378,8 @@ def _benchmark_impl(
                         row.error = row.metadata["reference_error"]
                     elif workload.oracle is not None:
                         raw_actual = call.result()
-                        use_baseline_ref = (
-                            baseline_reference_output is not None
-                            and impl.name != baseline
-                            and baseline is not None
-                            and not baseline.startswith("intent")
-                        )
-                        ref_value = baseline_reference_output if use_baseline_ref else expected
-                        ref_source = f"baseline:{baseline}" if use_baseline_ref else "oracle"
+                        ref_value = expected
+                        ref_source = "oracle"
                         spec = resolve_tolerance_spec(workload, case, inputs, call.tolerance, oracle_spec)
                         try:
                             canon_actual = apply_canonicalize(workload.canonicalize, raw_actual, case)
@@ -426,8 +412,6 @@ def _benchmark_impl(
                             row.metadata["numerical_verdict"] = verdict.to_dict()
                             if verdict.passed:
                                 row.correctness = "passed"
-                                if impl.name == baseline and not baseline.startswith("intent"):
-                                    baseline_reference_output = clone(raw_actual)
                             else:
                                 row.correctness = "failed"
                                 row.error = verdict.summary

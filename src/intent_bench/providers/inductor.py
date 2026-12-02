@@ -16,19 +16,23 @@ from ._common import (
 )
 from .torch_aten import _ALL_GROUP7
 
-# Group7 workloads compiled directly from PyTorch SDPA / ATen compositions.
-# `retention_recurrence` is claimed via `aten_rows.ROW_FUNCTIONS` so Inductor
-# targets the author's `I.ordered` recurrence rather than the parallel decay matrix,
-# and `attention_unscaled_max` on CPU requires the `sdpa` approximate-exp tier.
-_INDUCTOR_GROUP7 = tuple(n for n in _ALL_GROUP7 if n != "retention_recurrence")
+# Group7 workloads compiled directly from vectorized PyTorch SDPA / ATen compositions.
+_INDUCTOR_GROUP7 = _ALL_GROUP7
 
 _INDUCTOR_ATEN_ROWS = tuple(
     tag
     for tag in (*aten_rows.ROW_FUNCTIONS.keys(), "cpu/histogram")
-    if not tag.startswith("group7/") or tag == "group7/retention_recurrence"
+    if not tag.startswith("group7/")
 )
 
 _UNSCALED_TIERS = (
+    SemanticTier(
+        tier="default",
+        implementation="inductor",
+        device_kinds=("cpu",),
+        scoreboard_primary=True,
+        note="TorchInductor SDPA on CPU; eligibility determined by numerical verification",
+    ),
     SemanticTier(
         tier="sdpa",
         implementation="inductor",

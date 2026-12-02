@@ -37,23 +37,19 @@ def philox_uniform(seed, counters):
 def dropout_residual_rms_norm(x, residual, weight, dnormalized, dresidual_out,
                               seed, keep_probability, inverse_keep_probability,
                               inverse_features, epsilon, weight_offset):
-    if x.device.type == "cpu":
-        counters = np.arange(x.numel(), dtype=np.uint64).reshape(x.shape)
-        uniform = philox_uniform(seed, counters)
-    else:
-        # Philox4x32-10, four output words per counter. Signed int64
-        # multiplication preserves the low 64 bits used by the round.
-        block = torch.arange((x.numel() + 3) // 4, dtype=torch.int64, device=x.device)
-        mask = 0xffffffff
-        a, b = block & mask, block >> 32
-        c, d = torch.zeros_like(a), torch.zeros_like(a)
-        k0, k1 = int(seed) & mask, (int(seed) >> 32) & mask
-        for _ in range(10):
-            p, q = a * 0xd2511f53, c * 0xcd9e8d57
-            a, b, c, d = ((q >> 32) & mask) ^ b ^ k0, q & mask, ((p >> 32) & mask) ^ d ^ k1, p & mask
-            k0, k1 = (k0 + 0x9e3779b9) & mask, (k1 + 0xbb67ae85) & mask
-        words = torch.stack((a, b, c, d), -1).flatten()[:x.numel()].view(x.shape)
-        uniform = (words >> 8).float() * (2. ** -24)
+    # Philox4x32-10, four output words per counter. Signed int64
+    # multiplication preserves the low 64 bits used by the round on both CPU and GPU.
+    block = torch.arange((x.numel() + 3) // 4, dtype=torch.int64, device=x.device)
+    mask = 0xffffffff
+    a, b = block & mask, block >> 32
+    c, d = torch.zeros_like(a), torch.zeros_like(a)
+    k0, k1 = int(seed) & mask, (int(seed) >> 32) & mask
+    for _ in range(10):
+        p, q = a * 0xd2511f53, c * 0xcd9e8d57
+        a, b, c, d = ((q >> 32) & mask) ^ b ^ k0, q & mask, ((p >> 32) & mask) ^ d ^ k1, p & mask
+        k0, k1 = (k0 + 0x9e3779b9) & mask, (k1 + 0xbb67ae85) & mask
+    words = torch.stack((a, b, c, d), -1).flatten()[:x.numel()].view(x.shape)
+    uniform = (words >> 8).float() * (2. ** -24)
     keep_threshold = float(np.float32(keep_probability))
     keep = (uniform < keep_threshold).float()
     summed = (x.float() * keep * inverse_keep_probability + residual.float()).to(x.dtype)
@@ -614,12 +610,14 @@ def ordered_prefix(x):
 
 
 def compact_nonzero(values):
+    rows, cols = values.shape
     flags = values != 0.0
     prefix = flags.to(torch.int32).cumsum(dim=1, dtype=torch.int32)
-    output = torch.full_like(prefix, -1)
-    rows, columns = torch.nonzero(flags, as_tuple=True)
-    output[rows, prefix[rows, columns].long() - 1] = columns.to(torch.int32)
-    return output, flags.sum(dim=1, dtype=torch.int32)
+    padded = values.new_full((rows, cols + 1), -1, dtype=torch.int32)
+    col_ids = torch.arange(cols, dtype=torch.int32, device=values.device).expand(rows, cols)
+    dest = torch.where(flags, (prefix - 1).long(), cols)
+    padded.scatter_(1, dest, col_ids)
+    return padded[:, :cols], flags.sum(dim=1, dtype=torch.int32)
 
 
 def csr_spmv(row_offsets, column_indices, values, vector):
@@ -948,6 +946,18 @@ def selective_state_scan(x, decay, drive):
     return output
 
 
+def selective_state_scan_parallel(x, decay, drive):
+    a = decay.float()
+    u = drive.float() * x.float()
+    step = 1
+    length = x.shape[1]
+    while step < length:
+        u = torch.cat((u[:, :step], a[:, step:] * u[:, :-step] + u[:, step:]), dim=1)
+        a = torch.cat((a[:, :step], a[:, step:] * a[:, :-step]), dim=1)
+        step <<= 1
+    return u.to(x.dtype)
+
+
 def streamed_online_softmax_f16(x):
     return torch.softmax(x.float(), dim=-1).to(x.dtype)
 
@@ -1019,8 +1029,11 @@ def dropout(x, mixed_seed, drop_probability, inverse_keep_probability):
     hashed = hashed ^ (hashed >> 16)
     hashed = hashed ^ (hashed << 8)
     hashed = hashed ^ (hashed >> 4)
-    coin = ((hashed & 0x7FFFFFFF).cpu().numpy().astype(np.float32) / np.float32(2147483647.0)) > np.float32(drop_probability)
-    mask = torch.from_numpy(coin).to(x.device)
+    if torch.empty((), dtype=torch.float32).dtype == torch.float64:
+        coin = ((hashed & 0x7FFFFFFF).cpu().numpy().astype(np.float32) / np.float32(2147483647.0)) > np.float32(drop_probability)
+        mask = torch.from_numpy(coin).to(x.device)
+    else:
+        mask = ((hashed & 0x7FFFFFFF).to(torch.float32) * (2.0 ** -31)) > float(np.float32(drop_probability))
     scale = torch.tensor(inverse_keep_probability, dtype=x.dtype, device=x.device)
     return torch.where(mask, x * scale, x.new_zeros(()))
 
@@ -1116,20 +1129,22 @@ def moe_count_routes(topk_ids, counts):
 
 def moe_align_block_size(topk_ids, block_size, num_experts):
     flat = topk_ids.flatten()
-    counts = torch.bincount(flat.long(), minlength=num_experts)
+    numel = flat.numel()
+    counts = flat.new_zeros((num_experts,), dtype=torch.int64)
+    counts.scatter_add_(0, flat.long(), torch.ones_like(flat, dtype=torch.int64))
     padded = (counts + block_size - 1) // block_size * block_size
     offsets = torch.cat((flat.new_zeros(1, dtype=torch.int64), padded.cumsum(0)))
+    src_offsets = torch.cat((flat.new_zeros(1, dtype=torch.int64), counts.cumsum(0)))
     routes = torch.argsort(flat, stable=True).to(torch.int32)
-    capacity = flat.numel() + num_experts * (block_size - 1)
-    sorted_ids = torch.full((capacity,), flat.numel(), dtype=torch.int32, device=flat.device)
-    expert_ids = torch.empty(((capacity + block_size - 1) // block_size,), dtype=torch.int32, device=flat.device)
-    source_offset = 0
-    for expert in range(num_experts):
-        begin, end = int(offsets[expert]), int(offsets[expert + 1])
-        count = int(counts[expert])
-        sorted_ids[begin:begin + count] = routes[source_offset:source_offset + count]
-        expert_ids[begin // block_size:end // block_size] = expert
-        source_offset += count
+    sorted_experts = flat.gather(0, routes.long()).long()
+    rank_in_expert = torch.arange(numel, dtype=torch.int64, device=flat.device) - src_offsets[sorted_experts]
+    dst_pos = offsets[sorted_experts] + rank_in_expert
+    capacity = numel + num_experts * (block_size - 1)
+    sorted_ids = torch.full((capacity,), numel, dtype=torch.int32, device=flat.device)
+    sorted_ids.scatter_(0, dst_pos, routes)
+    num_blocks = (capacity + block_size - 1) // block_size
+    block_starts = torch.arange(num_blocks, dtype=torch.int64, device=flat.device) * block_size
+    expert_ids = torch.searchsorted(offsets[1:], block_starts, right=True).clamp_max(num_experts - 1).to(torch.int32)
     return sorted_ids, expert_ids, offsets[-1:].to(torch.int32)
 
 
@@ -1226,10 +1241,62 @@ def linear_attention_forward(q, k, v, scale):
     prefix = (key.transpose(-1, -2) @ value).cumsum(2)
     final = prefix[:, :, -1]
     previous = torch.cat((torch.zeros_like(prefix[:, :, :1]), prefix[:, :, :-1]), dim=2)
-    future = torch.ones((chunk, chunk), dtype=torch.bool).triu(1)
+    future = torch.ones((chunk, chunk), dtype=torch.bool, device=q.device).triu(1)
     intra = (query @ key.transpose(-1, -2)).masked_fill(future, 0.0) @ value
     output = query @ previous + intra
     return output.permute(0, 2, 3, 1, 4).reshape(batch, sequence, heads, value.shape[-1]), final
+
+
+def gated_delta_chunk_f32(query, key, value, gate, beta, scale):
+    batch, sequence, q_heads, dimension = query.shape
+    heads = value.shape[2]
+    if q_heads != heads:
+        group = heads // q_heads
+        query = query.repeat_interleave(group, dim=2)
+        key = key.repeat_interleave(group, dim=2)
+    chunk = 64
+    chunks = sequence // chunk
+    dev = query.device
+
+    def partition(tensor):
+        return tensor.float().reshape(batch, chunks, chunk, heads, tensor.shape[-1]).permute(0, 3, 1, 2, 4)
+
+    q, k, v = partition(query) * scale, partition(key), partition(value)
+    weights = beta.float().transpose(1, 2).reshape(batch, heads, chunks, chunk)
+    cumulative = gate.float().transpose(1, 2).reshape(batch, heads, chunks, chunk).cumsum(-1)
+    causal = torch.ones((chunk, chunk), dtype=torch.bool, device=dev).tril()
+    decay = (cumulative[..., :, None] - cumulative[..., None, :]).clamp_max(0.0).exp().masked_fill(~causal, 0.0)
+    weighted = k * weights[..., None]
+    triangular = (-(weighted @ k.transpose(-1, -2)) * decay).tril(-1)
+
+    inverse = torch.eye(chunk, dtype=triangular.dtype, device=dev).expand_as(triangular).clone()
+    b = 1
+    while b < chunk:
+        nb = chunk // (2 * b)
+        inv_blk = inverse.view(*triangular.shape[:-2], nb, 2, b, nb, 2, b)
+        t_blk = triangular.view(*triangular.shape[:-2], nb, 2, b, nb, 2, b)
+        idx = torch.arange(nb, device=dev)
+        l00 = inv_blk[..., idx, 0, :, idx, 0, :]
+        l11 = inv_blk[..., idx, 1, :, idx, 1, :]
+        sub = t_blk[..., idx, 1, :, idx, 0, :]
+        inv_blk[..., idx, 1, :, idx, 0, :] = l11 @ sub @ l00
+        b <<= 1
+
+    corrected = inverse @ (v * weights[..., None])
+    cumulative_keys = inverse @ (weighted * cumulative.exp()[..., None])
+    state = torch.zeros((batch, heads, dimension, value.shape[-1]), dtype=torch.float32, device=dev)
+    outputs = []
+    for position in range(chunks):
+        gates = cumulative[:, :, position]
+        query_chunk, key_chunk = q[:, :, position], k[:, :, position]
+        adjusted = corrected[:, :, position] - cumulative_keys[:, :, position] @ state
+        inter = (query_chunk * gates.exp()[..., None]) @ state
+        scores = (query_chunk @ key_chunk.transpose(-1, -2)) * decay[:, :, position]
+        outputs.append((inter + scores @ adjusted).to(value.dtype))
+        weighted_key = key_chunk * (gates[..., -1:] - gates).exp()[..., None]
+        state = state * gates[..., -1].exp()[..., None, None] + weighted_key.transpose(-1, -2) @ adjusted
+    output = torch.stack(outputs, dim=2)
+    return output.permute(0, 2, 3, 1, 4).reshape(batch, sequence, heads, value.shape[-1]), state
 
 
 def mamba_chunk_state_bf16_fwd(state_basis, x, dt, cumulative_decay):

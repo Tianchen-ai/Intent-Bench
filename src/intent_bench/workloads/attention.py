@@ -12,7 +12,9 @@ from ._domain_common import (
     build_domain_workload,
     domain_spec,
     f16_tensor,
+    has_torch,
     register_domain,
+    wrap_array,
 )
 
 
@@ -99,8 +101,6 @@ def register(suite):
 
 
 def _inputs(name, case, seed):
-    import torch
-
     p = case.parameters
     rng = np.random.default_rng(seed)
     if name == "sliding_window_attention":
@@ -132,7 +132,7 @@ def _inputs(name, case, seed):
             bf16_tensor(rng, (b, hq, s, d), 0.5),
             bf16_tensor(rng, (b, hk, s, d), 0.5),
             bf16_tensor(rng, (b, hk, s, d), 0.5),
-            torch.from_numpy(slopes),
+            wrap_array(slopes),
             1.0 / math.sqrt(d),
         )
     if name == "attention_unscaled_max":
@@ -156,7 +156,7 @@ def _inputs(name, case, seed):
             bf16_tensor(rng, (b, t, h, d), 0.5),
             bf16_tensor(rng, (b, t, h, d), 0.5),
             bf16_tensor(rng, (b, t, h, d), 0.5),
-            torch.from_numpy(gamma),
+            wrap_array(gamma),
             1.0 / math.sqrt(d),
         )
     if name == "grouped_flash_decode":
@@ -169,20 +169,32 @@ def _inputs(name, case, seed):
         qr = f16_tensor(rng, (8, 128, 64), 1.0)
         k = f16_tensor(rng, (4096, 16, 1, 512), 1.0)
         kr = f16_tensor(rng, (4096, 16, 1, 64), 1.0)
-        offsets = torch.arange(0, 4097, 512, dtype=torch.int32)
-        pages = torch.arange(4096, dtype=torch.int32)
-        lengths = torch.full((8,), 8192, dtype=torch.int32)
+        offsets = wrap_array(np.arange(0, 4097, 512, dtype=np.int32))
+        pages = wrap_array(np.arange(4096, dtype=np.int32))
+        lengths = wrap_array(np.full((8,), 8192, dtype=np.int32))
         return (q, qr, k, kr, offsets, pages, lengths, 576**-0.5)
     if name == "flash_attention_backward":
-        from ..references.pytorch_cpu import causal_attention_with_log2_lse
-
         q = f16_tensor(rng, (2, 16, 2048, 128), 0.5)
         k = f16_tensor(rng, (2, 16, 2048, 128), 0.5)
         v = f16_tensor(rng, (2, 16, 2048, 128), 0.5)
         dy = f16_tensor(rng, (2, 16, 2048, 128), 0.05)
         scale = q.shape[-1] ** -0.5
-        output, logs = causal_attention_with_log2_lse(q.float(), k.float(), v.float(), scale)
-        return (q, k, v, output.to(q.dtype), dy, logs, scale)
+        if has_torch():
+            from ..references.pytorch_cpu import causal_attention_with_log2_lse
+
+            output, logs = causal_attention_with_log2_lse(q.float(), k.float(), v.float(), scale)
+            return (q, k, v, output.to(q.dtype), dy, logs, scale)
+        qf, kf, vf = q.astype(np.float32), k.astype(np.float32), v.astype(np.float32)
+        s = qf.shape[2]
+        scores = np.matmul(qf, np.swapaxes(kf, -1, -2)) * np.float32(scale * math.log2(math.e))
+        causal = np.arange(s)[:, None] >= np.arange(s)[None, :]
+        scores = np.where(causal[None, None, :, :], scores, np.float32(-np.inf))
+        peak = np.max(scores, axis=-1, keepdims=True)
+        unnorm = np.exp2(scores - peak)
+        denom = np.sum(unnorm, axis=-1, keepdims=True)
+        logs_np = (peak + np.log2(denom)).squeeze(-1).astype(np.float32)
+        out_np = np.matmul(unnorm / denom, vf).astype(np.float16)
+        return (q, k, v, wrap_array(out_np), dy, wrap_array(logs_np), scale)
     raise KeyError(name)
 
 

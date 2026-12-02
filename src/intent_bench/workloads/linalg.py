@@ -13,6 +13,7 @@ from ._domain_common import (
     domain_spec,
     f16_tensor,
     register_domain,
+    wrap_array,
 )
 
 
@@ -62,8 +63,6 @@ def register(suite):
 
 
 def _inputs(name, case, seed):
-    import torch
-
     p = case.parameters
     rng = np.random.default_rng(seed)
 
@@ -71,7 +70,7 @@ def _inputs(name, case, seed):
         m, n, k = p["m"], p["n"], p["k"]
         lhs = (rng.standard_normal((m, k), dtype=np.float32) * 0.25).astype(np.float16)
         rhs = (rng.standard_normal((n, k), dtype=np.float32) * 0.25).astype(np.float16)
-        return (torch.from_numpy(lhs), torch.from_numpy(rhs))
+        return (wrap_array(lhs), wrap_array(rhs))
 
     if name == "triangular_solve":
         b, n, k = p["batch"], p["n"], p["rhs"]
@@ -81,7 +80,7 @@ def _inputs(name, case, seed):
         idx = np.arange(n)
         l_np[:, idx, idx] = diag
         rhs = rng.standard_normal((b, n, k), dtype=np.float32)
-        return (torch.from_numpy(l_np), torch.from_numpy(rhs))
+        return (wrap_array(l_np), wrap_array(rhs))
 
     if name == "depthwise_conv2d":
         b, c, h, w = p["batch"], p["channels"], p["height"], p["width"]
@@ -89,9 +88,9 @@ def _inputs(name, case, seed):
         weight = rng.standard_normal((c, 3, 3), dtype=np.float32) * 0.3
         bias = rng.standard_normal((c,), dtype=np.float32) * 0.1
         return (
-            torch.from_numpy(x),
-            torch.from_numpy(weight),
-            torch.from_numpy(bias),
+            wrap_array(x),
+            wrap_array(weight),
+            wrap_array(bias),
         )
 
     if name == "qkv_projection":
@@ -101,20 +100,25 @@ def _inputs(name, case, seed):
         return (x, packed)
 
     if name == "moe_expert_projection":
-        tokens, hidden, out_dim, experts, topk = p["tokens"], p["hidden"], p["out"], p["experts"], p["topk"]
+        tokens, hidden, out_dim, experts, _topk = p["tokens"], p["hidden"], p["out"], p["experts"], p["topk"]
         x = bf16_tensor(rng, (tokens, hidden), 1.0)
         weight = bf16_tensor(rng, (experts, out_dim, hidden), 1.0)
-        ids = torch.stack(
+        ids = np.stack(
             (
-                torch.arange(tokens) % experts,
-                (torch.arange(tokens) + 1) % experts,
+                np.arange(tokens, dtype=np.int32) % experts,
+                (np.arange(tokens, dtype=np.int32) + 1) % experts,
             ),
-            dim=1,
-        ).to(torch.int32)
-        flat = ids.flatten()
-        routes = torch.argsort(flat, stable=True).to(torch.int32)
-        offsets = torch.cat((flat.new_zeros(1), torch.bincount(flat, minlength=experts).cumsum(0))).int()
-        return (x, offsets, routes, weight)
+            axis=1,
+        )
+        flat = ids.ravel()
+        routes = np.argsort(flat, kind="stable").astype(np.int32)
+        offsets = np.concatenate(
+            (
+                np.zeros(1, dtype=np.int32),
+                np.bincount(flat, minlength=experts).cumsum(dtype=np.int32),
+            )
+        )
+        return (x, wrap_array(offsets), wrap_array(routes), weight)
 
     raise KeyError(name)
 

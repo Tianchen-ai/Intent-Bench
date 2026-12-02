@@ -10,7 +10,9 @@ from ._domain_common import (
     bf16_tensor,
     build_domain_workload,
     domain_spec,
+    has_torch,
     register_domain,
+    wrap_array,
 )
 
 
@@ -79,33 +81,31 @@ def register(suite):
 
 
 def _inputs(name, case, seed):
-    import torch
-
     p = case.parameters
     rng = np.random.default_rng(seed)
 
     if name == "cross_entropy":
         m, v = p["rows"], p["vocab"]
         logits = bf16_tensor(rng, (m, v), 1.0)
-        targets = torch.from_numpy(rng.integers(0, v, size=(m,), dtype=np.int32))
-        grad_loss = torch.from_numpy(rng.uniform(0.1, 1.5, size=(m,)).astype(np.float32))
+        targets = wrap_array(rng.integers(0, v, size=(m,), dtype=np.int32))
+        grad_loss = wrap_array(rng.uniform(0.1, 1.5, size=(m,)).astype(np.float32))
         return (logits, targets, grad_loss)
 
     if name == "log_softmax_kl":
         m, v = p["rows"], p["vocab"]
-        logits = torch.from_numpy(rng.standard_normal((m, v), dtype=np.float32))
+        logits = wrap_array(rng.standard_normal((m, v), dtype=np.float32))
         scores = rng.standard_normal((m, v), dtype=np.float32) * 0.8
         scores -= scores.max(axis=-1, keepdims=True)
         probs = np.exp(scores)
         probs /= probs.sum(axis=-1, keepdims=True)
-        return (logits, torch.from_numpy(probs.astype(np.float32)))
+        return (logits, wrap_array(probs.astype(np.float32)))
 
     if name == "layer_norm_welford":
         r, c, eps = p["rows"], p["cols"], p["eps"]
         return (
-            torch.from_numpy(rng.standard_normal((r, c), dtype=np.float32)),
-            torch.from_numpy(rng.standard_normal((c,), dtype=np.float32) * 0.5 + 1.0),
-            torch.from_numpy(rng.standard_normal((c,), dtype=np.float32) * 0.1),
+            wrap_array(rng.standard_normal((r, c), dtype=np.float32)),
+            wrap_array(rng.standard_normal((c,), dtype=np.float32) * 0.5 + 1.0),
+            wrap_array(rng.standard_normal((c,), dtype=np.float32) * 0.1),
             float(eps),
         )
 
@@ -114,8 +114,8 @@ def _inputs(name, case, seed):
         return (
             bf16_tensor(rng, (b, 32, s, 128), 1.0),
             bf16_tensor(rng, (b, 8, s, 128), 1.0),
-            bf16_tensor(rng, (128,), 0.5) + 1.0,
-            bf16_tensor(rng, (128,), 0.5) + 1.0,
+            bf16_tensor(rng, (128,), 0.5, bias=1.0),
+            bf16_tensor(rng, (128,), 0.5, bias=1.0),
             bf16_tensor(rng, (s, 64), 0.5),
             bf16_tensor(rng, (s, 64), 0.5),
             1.0 / 128.0,
@@ -127,7 +127,7 @@ def _inputs(name, case, seed):
         return (
             bf16_tensor(rng, (r, c), 1.0),
             bf16_tensor(rng, (r, c), 1.0),
-            bf16_tensor(rng, (c,), 0.5) + 1.0,
+            bf16_tensor(rng, (c,), 0.5, bias=1.0),
             1.0 / float(c),
             float(eps),
         )
@@ -164,10 +164,17 @@ def _inputs(name, case, seed):
         x = bf16_tensor(rng, (r, c), 0.5)
         dy = bf16_tensor(rng, (r, c), 0.05)
         weight = bf16_tensor(rng, (c,), 1.0)
-        values = x.float()
-        mean = values.mean(dim=1)
-        inv = torch.rsqrt((values - mean[:, None]).square().mean(dim=1) + float(eps))
-        return (x, dy, weight, mean, inv, 1.0 / float(c))
+        if has_torch():
+            import torch
+
+            values = x.float()
+            mean = values.mean(dim=1)
+            inv = torch.rsqrt((values - mean[:, None]).square().mean(dim=1) + float(eps))
+            return (x, dy, weight, mean, inv, 1.0 / float(c))
+        values_np = x.astype(np.float32)
+        mean_np = values_np.mean(axis=1, dtype=np.float32)
+        inv_np = (1.0 / np.sqrt(((values_np - mean_np[:, None]) ** 2).mean(axis=1, dtype=np.float32) + float(eps))).astype(np.float32)
+        return (x, dy, weight, wrap_array(mean_np), wrap_array(inv_np), 1.0 / float(c))
 
     raise KeyError(name)
 

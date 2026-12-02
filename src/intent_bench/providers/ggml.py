@@ -76,15 +76,6 @@ PROVIDER = ReferenceProvider(
             "ggml",
             ("cpu",),
             "GGML norm with FP32 gain and bias",
-            semantic_tiers=(
-                SemanticTier(
-                    tier="welford",
-                    implementation="ggml",
-                    device_kinds=("cpu",),
-                    scoreboard_primary=False,
-                    note="Centered variance; author program explicitly specifies raw moments E[x^2]-E[x]^2",
-                ),
-            ),
         ),
         program_claim(
             "gated_delta",

@@ -103,6 +103,18 @@ def prepare(name, implementation, arguments, environment):
                 return parameter, first, second
             library = "ATen _fused_adamw_"
     elif name == "cholesky":
+        if str(x.device).startswith("mlu"):
+            from ..mlu_capabilities import GAP_LINALG_NO_DEVICE_KERNEL, check_mlu_reference_capability
+
+            check_mlu_reference_capability(
+                "program/cholesky",
+                implementation=implementation,
+                device=str(x.device),
+                env=environment,
+                inputs=arguments,
+            )
+            if not torch._C._dispatch_has_kernel_for_dispatch_key("aten::linalg_cholesky_ex.L", "PrivateUse1"):
+                raise GAP_LINALG_NO_DEVICE_KERNEL.as_error()
         info = torch.empty(x.shape[:-2], dtype=torch.int32, device=x.device)
         def run():
             torch.linalg.cholesky_ex(x, check_errors=False, out=(x, info))

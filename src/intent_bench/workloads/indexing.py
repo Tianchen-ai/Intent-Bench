@@ -13,6 +13,7 @@ from ._domain_common import (
     domain_spec,
     f16_tensor,
     register_domain,
+    wrap_array,
 )
 
 
@@ -76,26 +77,24 @@ def register(suite):
 
 
 def _inputs(name, case, seed):
-    import torch
-
     p = case.parameters
     rng = np.random.default_rng(seed)
 
     if name == "embedding_bag":
         bags, vocab, dim, max_bag = p["bags"], p["vocab"], p["dim"], p["max_bag"]
-        table = torch.from_numpy(rng.standard_normal((vocab, dim), dtype=np.float32))
+        table = wrap_array(rng.standard_normal((vocab, dim), dtype=np.float32))
         lengths = rng.integers(0, max_bag + 1, size=(bags,), dtype=np.int32)
         offsets = np.empty((bags + 1,), dtype=np.int32)
         offsets[0] = 0
         np.cumsum(lengths, dtype=np.int32, out=offsets[1:])
         total = int(offsets[-1])
-        indices = torch.from_numpy(rng.integers(0, vocab, size=(total,), dtype=np.int32))
-        return (table, indices, torch.from_numpy(offsets))
+        indices = wrap_array(rng.integers(0, vocab, size=(total,), dtype=np.int32))
+        return (table, indices, wrap_array(offsets))
 
     if name == "index_add":
         rows, updates, dim = p["rows"], p["updates"], p["dim"]
-        base = torch.from_numpy(rng.standard_normal((rows, dim), dtype=np.float32))
-        src = torch.from_numpy(rng.standard_normal((updates, dim), dtype=np.float32))
+        base = wrap_array(rng.standard_normal((rows, dim), dtype=np.float32))
+        src = wrap_array(rng.standard_normal((updates, dim), dtype=np.float32))
         hot = updates // 4
         idx_np = np.concatenate(
             (
@@ -104,24 +103,24 @@ def _inputs(name, case, seed):
             )
         )
         rng.shuffle(idx_np)
-        return (base, torch.from_numpy(idx_np), src)
+        return (base, wrap_array(idx_np), src)
 
     if name == "topk_rows":
         m, v = p["rows"], p["cols"]
         base = rng.standard_normal((m, v), dtype=np.float32)
         jitter = np.arange(v, dtype=np.float32)[None, :] * 1e-6
-        return (torch.from_numpy((base + jitter).astype(np.float32)),)
+        return (wrap_array((base + jitter).astype(np.float32)),)
 
     if name == "radix_pass":
         rows, cols, divisor = p["rows"], p["cols"], p["divisor"]
-        keys = torch.from_numpy(rng.integers(0, 1 << 24, size=(rows, cols), dtype=np.int32))
+        keys = wrap_array(rng.integers(0, 1 << 24, size=(rows, cols), dtype=np.int32))
         vals_np = np.broadcast_to(np.arange(cols, dtype=np.int32)[None, :], (rows, cols)).copy()
-        return (keys, torch.from_numpy(vals_np), int(divisor))
+        return (keys, wrap_array(vals_np), int(divisor))
 
     if name == "flaggems_histogram":
         n, bins = p["samples"], p["bins"]
         vals = rng.integers(0, bins, size=(n,), dtype=np.int32).astype(np.float32)
-        return (torch.from_numpy(vals),)
+        return (wrap_array(vals),)
 
     if name == "rotary_embedding_equivalent_index":
         heads, tokens, dim = p["heads"], p["tokens"], p["dim"]

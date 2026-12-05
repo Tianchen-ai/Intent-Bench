@@ -194,6 +194,10 @@ def author_arguments(values, device):
     def transfer(x):
         if not isinstance(x, ProgramInput):
             return x
+        if device.startswith("mlu:") and x.dtype in {"i64", "f8e4m3fn"}:
+            from intentdsl import from_buffer
+
+            return from_buffer(x.data.view("uint8"), shape=x.shape, dtype=x.dtype, device=device)
         dt = resolve_torch_dtype(x.dtype)
         if x.dtype in {"f8e4m3fn", "f8e5m2"}:
             raw = torch.from_numpy(x.data.copy()).reshape(x.shape)

@@ -18,6 +18,13 @@ def check_execution(environment, requires_ime):
 
 
 def q4_projection_reference(weights, activation, *, fp64=False):
+    from ..references.quantization import q8_fields
+
+    scale, codes = q8_fields(activation.astype("float32", copy=False))
+    return q4_q8_dot(weights, scale, codes, fp64=fp64 or activation.dtype == np.float64)
+
+
+def q4_q8_dot(weights, scale, codes, *, fp64):
     n, g, _ = weights.shape
     d = weights[..., :2].copy().view("<f2").reshape(n, g).astype("float32")
     dmin = weights[..., 2:4].copy().view("<f2").reshape(n, g).astype("float32")
@@ -32,10 +39,7 @@ def q4_projection_reference(weights, activation, *, fp64=False):
         else:
             scales[..., j] = (packed[..., j + 4] & 15) | ((packed[..., j - 4] >> 6) << 4)
             minimum[..., j] = (packed[..., j + 4] >> 4) | ((packed[..., j] >> 6) << 4)
-    from ..references.quantization import q8_fields
-
-    scale, codes = q8_fields(activation.astype("float32", copy=False))
-    if fp64 or activation.dtype == np.float64:
+    if fp64:
         dequant64 = np.empty((n, g, 256), dtype="float64")
         d64, dmin64 = d.astype("float64"), dmin.astype("float64")
         for j in range(8):

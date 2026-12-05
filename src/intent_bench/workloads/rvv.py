@@ -40,6 +40,16 @@ def q4_projection_fp64_reference(case, inputs):
     return np.stack([q4_projection_reference(weights, row, fp64=True) for row in act_3d], axis=0)
 
 
+def q4_dot_fp64_reference(case, inputs):
+    from .weft import q4_q8_dot
+
+    weights, activation = inputs
+    records = activation.reshape(-1, 292)
+    scale = records[:, :4].copy().view("<f4").reshape(-1)
+    codes = records[:, 4:260].view(np.int8)
+    return q4_q8_dot(weights, scale, codes, fp64=True)[None, :]
+
+
 def _resolve_rvv_v2_definition(symbol: str, env):
     try:
         from ..intent_examples import load_intent_examples
@@ -293,7 +303,8 @@ def build(name):
         inputs,
         impls,
         oracle=oracle,
-        fp64_oracle=q4_projection_fp64_reference if name == "q4_projection" else None,
+        fp64_oracle={"q4_projection": q4_projection_fp64_reference,
+                     "q4_dot": q4_dot_fp64_reference}.get(name),
         family="rvv/" + name,
         default_baseline="ggml",
         prepare_inputs=encode if name in {"q4_dot", "q4_projection"} else None,

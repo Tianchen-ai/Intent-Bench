@@ -270,7 +270,10 @@ def build(name):
             weights, activation = data
             args = (weights, activation.reshape(-1, 292))
         if device != "cpu":
-            args = tuple(transfer_to_device(x, device) if isinstance(x, np.ndarray) else x for x in args)
+            from ._domain_common import to_torch_data
+
+            args = tuple(transfer_to_device(x, device) if hasattr(x, "to") else x
+                         for x in to_torch_data(args))
         call = bind_definition(defn, backend, args, env, device, author_program=symbol)
         if name == "q8_quantize":
             raw_res = call.result

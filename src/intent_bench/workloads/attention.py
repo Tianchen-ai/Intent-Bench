@@ -346,11 +346,22 @@ def _oracle(name, case, data):
         return paged_split_decode(*data)
 
     if name == "flash_attention_backward":
-        from ..references.pytorch_cpu import prepare_attention_backward
-
-        q, k, v, _, dy, _, scale = data
-        _, _, gradients = prepare_attention_backward(q, k, v, dy, scale)
-        return gradients()
+        q, k, v, saved, dy, log2_lse, scale = data
+        # A backward invocation consumes these particular saved tensors. A
+        # second forward, especially under FP64 promotion, changes the input.
+        query = q.detach().float().requires_grad_(True)
+        key = k.detach().float().requires_grad_(True)
+        scores = (query @ key.transpose(-1, -2)) * scale
+        causal = torch.ones(scores.shape[-2:], dtype=torch.bool, device=q.device).tril()
+        prob = (scores.detach() - log2_lse.float().unsqueeze(-1) * math.log(2)).masked_fill(
+            ~causal, -math.inf
+        ).exp()
+        delta = (saved.float() * dy.float()).sum(-1, keepdim=True)
+        dp = dy.float() @ v.float().transpose(-1, -2)
+        ds = (prob * (dp - delta)).to(q.dtype).float()
+        dq, dk = torch.autograd.grad(scores, (query, key), ds)
+        dv = prob.to(v.dtype).float().transpose(-1, -2) @ dy.float()
+        return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype)
 
     raise KeyError(name)
 

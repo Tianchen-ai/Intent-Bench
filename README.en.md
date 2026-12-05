@@ -77,7 +77,7 @@ When compiled outputs differ from a reference implementation, follow three steps
 2. **Run Bench's numerical verdict**: run `intent-bench run <workload> --env <env> --impl <impl> --check-only` to evaluate hard checks (exact integers/indices, NaN/Inf positions and signs, sentinel guards), RMS-scaled `assert_close`, and Dynamo `same()` k-factor RMSE / 10x max-error bounds relative to FP64.
 3. **Classify by verdict**: differences within the verdict are permitted under the contract; differences outside the verdict (or any hard-check failure) are bug candidates—follow `first_failure` and `next_action` in `metadata.numerical_verdict`.
 
-## Execution, device locks and output
+## Execution and output
 
 Copy a template from `examples/environments/{gpu,cpu,mlu}.json` to `~/.config/intent-bench/environments/` or pass its path directly to `--env`.
 
@@ -85,7 +85,7 @@ Profiles select local Python, device, threads and toolchain paths on the target 
 CPU `cpus` selects the allowed core set; `threads` is a budget; Intent discovers ISA/VLEN locally.
 MLU uses `device="mlu:0"` and NeuWare paths in `options`.
 
-CLI, Python API, MCP and suites share `RunRequest` and the local execution service. Requests have timeouts and preserve failure stages/logs. The `compilerinfra-bench` device layer automatically acquires canonical locks at `/tmp/compilerinfra-<device>.lock` (`/tmp/compilerinfra-cpu.lock`, `/tmp/compilerinfra-cuda-0.lock`, `/tmp/compilerinfra-mlu-0.lock`, etc.) during device windows to serialize concurrent invocations on the same hardware.
+CLI, Python API, MCP and suites share `RunRequest` and the local execution service. Requests have timeouts and preserve failure stages/logs. Timing takes no device lock; occupancy and dispersion warnings mark results disturbed by other work on the same hardware.
 
 Use `--oracle-env` when the active interpreter lacks an oracle's optional dependencies and another local Python environment on the machine provides them.
 

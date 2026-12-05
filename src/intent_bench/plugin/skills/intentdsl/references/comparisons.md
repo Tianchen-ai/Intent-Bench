@@ -65,6 +65,5 @@ GPU waits for host submission. Graph timing event nodes exclude graph submission
 Use `list_environments` to find names, devices and interpreter/toolchain paths.
 Profiles live under `~/.config/intent-bench/environments/` (or
 `INTENT_BENCH_ENVIRONMENTS`). Run `intent-bench` in-place on the target machine;
-native library bindings (`cnnl`, `ggml`) execute in-process via `ctypes`, and the
-device layer serializes timing via `/tmp/compilerinfra-<device>.lock`.
+native library bindings (`cnnl`, `ggml`) execute in-process via `ctypes`.
 The CLI accepts an explicit profile JSON path as well as a saved name.

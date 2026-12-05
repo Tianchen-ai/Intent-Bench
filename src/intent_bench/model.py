@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from compilerinfra_bench import DeviceBusyError, registered_timing_methods
+from compilerinfra_bench import registered_timing_methods
 from .variants import ShapeSemantics
 
 
@@ -26,10 +26,6 @@ class ImplementationMissing(BenchError):
 
 class UnsupportedSignature(BenchError):
     status = "unsupported"
-
-
-class DeviceBusy(BenchError, DeviceBusyError):
-    status = "skipped_busy"
 
 
 @dataclass(frozen=True)

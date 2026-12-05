@@ -82,7 +82,7 @@ FlagGems baseline。使用 describe 查询当前可选实现。
 2. **再跑 Bench 的数值判据**：执行 `intent-bench run <workload> --env <env> --impl <impl> --check-only`，查看 `metadata.numerical_verdict` 报告的判据分支（硬检查 + RMS 缩放 `assert_close` + Dynamo `same()` k 倍 RMSE 与 10 倍最大误差守卫）、编译结果与参照各自相对 FP64 的误差及比值。
 3. **按判据结论分流**：落在判据允许范围内的差异属于浮点归约顺序或已授权许可下的合法差异；超出判据（或触发 NaN/Inf 错位、整数/索引不等、越界/掩码外写入等硬检查失败）才是 bug 候选，按报告中的 `first_failure` 三值与 `next_action` 排查许可、归约精度或编译器变换。
 
-## 执行环境与设备锁
+## 执行环境
 
 环境配置位于 `~/.config/intent-bench/environments/NAME.json`，也可直接向 `--env` 传配置路径（模板见 `examples/environments/{gpu,cpu,mlu}.json`）。同一份 `RunRequest` 被 CLI、Python API、MCP 和 suite 共享：
 
@@ -103,7 +103,7 @@ MLU 使用 `device: "mlu:0"`，Intent 后端选项按原样放在 `options.inten
 若当前解释器缺少某个数值 oracle 的可选依赖，可通过 `--oracle-env` 指定本机另一个 Python 环境执行原 oracle 与检查器。
 
 超时按请求边界处理；失败保留阶段和日志，不自动换后端或计时方式。
-计时窗口由 `compilerinfra-bench` 设备层按规范化设备身份自动获取 `/tmp/compilerinfra-<device>.lock` 互斥锁（CPU 统一为 `/tmp/compilerinfra-cpu.lock`，CUDA/MLU 为 `/tmp/compilerinfra-cuda-0.lock`、`/tmp/compilerinfra-mlu-0.lock` 等），保证同机多任务串行不抢占。
+计时不对设备加锁；同机有其他负载时，由设备占用和样本离散度告警标出受干扰的结果。
 
 ## 运行输出
 

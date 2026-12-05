@@ -20,7 +20,7 @@ compilerinfra-dev --workspace ../compilerinfra/projects/intentdsl bench-describe
 - **参照库 provider**：放在本仓 `src/intent_bench/providers/<库>.py`（`ReferenceProvider` 自动发现，声明 `compiled`/`library`/`eager`；CNNL 与 GGML 通过 `implementations/native_libraries.py` 在同一进程内用 `ctypes` 直接调用，缓存于 `${XDG_CACHE_HOME:-~/.cache}/intent-bench/native/`）。
 - **上游参照源码与许可证**：连同各自 `LICENSE` 放在本仓 `src/intent_bench/references/<上游>/`；新增硬件计时适配器放在 `compilerinfra/bench/compilerinfra_bench/devices/<kind>.py`；新增编译出口放在 `Intent/exits/<exit>/`。
 
-## 目标机就地运行、输出与设备锁
+## 目标机就地运行与输出
 
 - **就地执行**：在目标机上安装 `compilerinfra`、`Intent` 与 `Intent-Bench`，直接就地运行 `intent-bench`（不做跨机 `scp`/`npy`/Base64 分发；远端机器经外部 SSH 登录后在目标机本地执行）：
   ```sh
@@ -28,7 +28,7 @@ compilerinfra-dev --workspace ../compilerinfra/projects/intentdsl bench-describe
     --impl intent-v2:triton,inductor --baseline inductor
   ```
 - **运行输出**：默认根目录为 XDG 路径 `${XDG_STATE_HOME:-~/.local/state}/intent-bench`（可用 `INTENT_BENCH_OUTPUT_ROOT` 覆盖）。每次运行独立写入 `runs/<id>/`，并通过原子替换将 `latest` 软链接指向最新一次运行，不删除历史结果；里程碑计分板 CSV 存于 `results/<ver>/`。
-- **设备锁与提交检查**：计时窗口由 `compilerinfra-bench` 设备层自动持锁 `/tmp/compilerinfra-<device>.lock`（CPU 统一为 `cpu`，CUDA/MLU 为 `cuda-0`、`mlu-0` 等）。不修改编译器算法或放宽容差以迁就测试；启用 `.githooks/pre-push`（`git config core.hooksPath .githooks`），未经授权不执行 `git push`。
+- **提交检查**：不修改编译器算法或放宽容差以迁就测试；启用 `.githooks/pre-push`（`git config core.hooksPath .githooks`），未经授权不执行 `git push`。
 - 显式选择 CUDA 设备运行时，控制进程先排队取锁，再启动计时限额内的 worker。`worker.log` 记录取锁耗时、执行阶段和超时调用栈。
 
 ## 数值正确

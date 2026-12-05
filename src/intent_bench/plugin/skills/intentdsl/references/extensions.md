@@ -58,5 +58,5 @@ and set `baseline="triton"`. Add Intent implementations only when requested.
 
 The Python API `run(RunRequest("/path/to/file.py:bench", ("mine", "triton"),
 environment=env, baseline="triton"))` uses the same local bounded worker, XDG `runs/<id>/`
-output layout and `/tmp/compilerinfra-<device>.lock` device locking as CLI/MCP. Import
+output layout as CLI/MCP. Import
 run and RunRequest from intent_bench. User files have no experimental candidate-import restrictions.

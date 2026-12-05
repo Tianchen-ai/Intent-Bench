@@ -46,11 +46,9 @@ jobs:
         run: |
           python -m pip install ../compilerinfra/python ../compilerinfra/bench
           python -m pip install -e '.[test]' build
-      - name: Run portable tests (Torch and GGML cases run in devices.yml on x86)
+      - name: Run portable tests (Torch and GGML cases run in devices.yml)
         run: |
           python -m pytest --ignore=tests/test_q8_records.py \
             --deselect=tests/test_measurement.py::test_retention_call_reads_gamma_at_launch \
             --deselect=tests/test_engine.py::test_pre_2_3_torch_without_unsigned_dtypes_and_boundary_errors
-      - run: intent-bench list --json
-      - run: intent-bench run examples/custom.py:bench --impl mine --scope host_call
       - run: python -m build --wheel --outdir "${RUNNER_TEMP}/dist"

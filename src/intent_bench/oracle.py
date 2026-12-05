@@ -8,7 +8,7 @@ import traceback
 
 from compilerinfra_bench import evaluate_outputs, summarize_size_scaling
 
-from .model import DeviceBusy, Result
+from .model import Result
 
 
 def validate_request(request, directory, rows):
@@ -258,8 +258,6 @@ def validate_captured(request, root, participants):
                 row.update(status="passed", correctness="passed")
             else:
                 row.update(status="numerical_failed", correctness="failed", error=verdict.summary)
-        except DeviceBusy as error:
-            row.update(status=error.status, correctness="unchecked", error=str(error))
         except AssertionError as error:
             row.update(status="numerical_failed", correctness="failed", error=str(error))
         except Exception as error:

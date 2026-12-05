@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Drop device locks and the `skipped_busy` status; a worker's timeout now covers only its own work. CI keeps only the x86 tests that need Torch and GGML; the per-device sample runs are gone.
+
 ## 0.3.0
 
 ### Unified Benchmark Architecture

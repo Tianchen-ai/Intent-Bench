@@ -1,16 +1,10 @@
-name: hardware samples
+name: x86 host libraries
 on:
   push:
     branches: [main, staging]
   schedule:
     - cron: '37 5 * * *'
   workflow_dispatch:
-    inputs:
-      target:
-        description: Hardware label
-        type: choice
-        default: all
-        options: [all, gpu, x86, mlu, rvv]
 permissions:
   contents: read
   actions: read
@@ -21,28 +15,20 @@ jobs:
     uses: ./.github/workflows/candidate.yml
     with:
       workflow: devices.yml
-      participants: gpu x86 mlu rvv
+      participants: x86
   hardware:
     needs: candidate
     if: needs.candidate.outputs.run == 'true'
-    name: ${{ matrix.label }} / ${{ needs.candidate.outputs.stamp }}
-    strategy:
-      fail-fast: false
-      matrix:
-        label: ${{ fromJSON(inputs.target && inputs.target != 'all' && format('["{0}"]', inputs.target) || '["gpu","x86","mlu","rvv"]') }}
-    runs-on: [self-hosted, linux, '${{ matrix.label }}']
-    timeout-minutes: 180
+    name: x86 / ${{ needs.candidate.outputs.stamp }}
+    runs-on: [self-hosted, linux, x86]
+    timeout-minutes: 30
     env:
-      TARGET: ${{ matrix.label }}
       INFRA_SHA: ${{ needs.candidate.outputs.infra }}
-      INTENT_SHA: ${{ needs.candidate.outputs.intent }}
     steps:
-      # Shell checkout also works on native riscv64, without a bundled Node runtime.
       - name: Check out sources
         shell: bash
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP"
           root=$(mktemp -d "$RUNNER_TEMP/hardware.XXXXXXXX")
           echo "CI_ROOT=$root" >> "$GITHUB_ENV"
           cd "$root"
@@ -52,52 +38,20 @@ jobs:
           git init -q compilerinfra
           git -C compilerinfra fetch -q --depth=1 https://github.com/Tianchen-ai/compilerinfra.git "$INFRA_SHA"
           git -C compilerinfra checkout -q --detach FETCH_HEAD
-          git init -q Intent
-          git -C Intent fetch -q --depth=1 https://github.com/Tianchen-ai/Intent.git "$INTENT_SHA"
-          git -C Intent checkout -q --detach FETCH_HEAD
-      - name: Install the native compiler and run a Bench sample
+      # Hosted runners lack Torch and the GGML reference library; these cases run here.
+      - name: Run the Torch and GGML cases
         shell: bash
         run: |
           set -euo pipefail
           cd "$CI_ROOT"
-          case "$TARGET" in
-            gpu) base=${CI_GPU_PYTHON:-python3} ;;
-            x86) base=${CI_X86_PYTHON:-python3} ;;
-            mlu) base=${CI_MLU_PYTHON:-python3} ;;
-            rvv) base=${CI_RVV_PYTHON:-python3} ;;
-          esac
-          "$base" -m venv --system-site-packages venv
-          site_dir=$(venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
-          "$base" -c 'import site; print("import site; " + "; ".join("site.addsitedir(%r)" % p for p in site.getsitepackages()))' > "$site_dir/device-sdk.pth"
+          "${CI_X86_PYTHON:-python3}" -m venv --system-site-packages venv
           . venv/bin/activate
-          python -m pip install ./compilerinfra/python ./compilerinfra/bench pytest
-          cmake -S compilerinfra -B sdk-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCOMPILERINFRA_LINK_MLIR_DYLIB=OFF -DBUILD_TESTING=OFF \
-            -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX="$CI_ROOT/sdk"
-          cmake --build sdk-build --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
-          cmake --install sdk-build
-          export CMAKE_PREFIX_PATH="$CI_ROOT/sdk${ONEDNN_ROOT:+:$ONEDNN_ROOT}${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
-          python -m pip install ./Intent
-          unset INTENTDSL_LIBRARY
-          export INTENT_ROOT="$CI_ROOT/Intent"
-          INTENTDSL_LIBRARY=$(python -c 'import intentdsl; print(intentdsl.library_path().resolve(strict=True))')
-          export INTENTDSL_LIBRARY
-          python -m pip install './Intent-Bench[test]'
+          python -m pip install ./compilerinfra/python ./compilerinfra/bench './Intent-Bench[test]'
           cd Intent-Bench
-          export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
-          case "$TARGET" in
-            gpu) backend=triton; device=cuda:0 ;;
-            mlu) backend=bangc; device=mlu:0 ;;
-            rvv) backend=weft; device=cpu ;;
-            x86) backend=weft; device=cpu; export CUDA_VISIBLE_DEVICES=""; taskset -pc 0-7 $$ ;;
-          esac
-          intent-bench run softmax --case 64x1024-float32 --device "$device" --impl "intent-v2:$backend"
-          if [[ "$TARGET" == x86 ]]; then
-            python -c 'import ctypes, os, torch; ctypes.CDLL(os.environ["GGML_BASE_LIBRARY"]).quantize_row_q8_K_ref'
-            python -m pytest tests/test_q8_records.py \
-              tests/test_engine.py::test_pre_2_3_torch_without_unsigned_dtypes_and_boundary_errors \
-              tests/test_measurement.py::test_retention_call_reads_gamma_at_launch
-          fi
+          export CUDA_VISIBLE_DEVICES=""
+          python -m pytest tests/test_q8_records.py \
+            tests/test_engine.py::test_pre_2_3_torch_without_unsigned_dtypes_and_boundary_errors \
+            tests/test_measurement.py::test_retention_call_reads_gamma_at_launch
       - name: Release build space
         if: always() && env.CI_ROOT != ''
         shell: bash

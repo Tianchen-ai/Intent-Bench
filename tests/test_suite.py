@@ -4,41 +4,6 @@ from intent_bench.results import read,save
 from intent_bench import suites
 
 
-def test_gpu_worker_queues_before_start_and_shares_device_lock(tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-    import subprocess
-    import sys
-    import time
-    from compilerinfra_bench import device_lock_path
-    from intent_bench.execution import Workspace
-
-    monkeypatch.setenv("COMPILERINFRA_BENCH_LOCK_DIR", str(tmp_path))
-    lock = device_lock_path("cuda:0")
-    holder = subprocess.Popen(
-        [sys.executable, "-c", "import sys, fcntl; f = open(sys.argv[1], 'w'); "
-         "fcntl.flock(f, fcntl.LOCK_EX); print('ready', flush=True); sys.stdin.read()", str(lock)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-    )
-    workspace = Workspace(Environment(), directory=tmp_path)
-    log = tmp_path / "worker.log"
-    with holder, ThreadPoolExecutor() as pool:
-        try:
-            assert holder.stdout.readline().strip() == "ready"
-            job = pool.submit(workspace.run, [sys.executable, "-c",
-                "from compilerinfra_bench import acquire_device_lock\n"
-                "with acquire_device_lock('cuda:0', wait=False): print('worker acquired')"],
-                timeout=3, log=log, device="cuda")
-            deadline = time.monotonic() + 5
-            while not log.exists() or "waiting for" not in log.read_text():
-                assert time.monotonic() < deadline
-                time.sleep(.01)
-            assert "starting worker" not in log.read_text()
-        finally:
-            holder.stdin.close()
-        assert job.result(timeout=10) == 0
-    assert str(lock) in log.read_text() and "worker acquired" in log.read_text()
-
-
 def test_worker_timeout_keeps_buffered_output(tmp_path):
     import sys
     from intent_bench.execution import Workspace

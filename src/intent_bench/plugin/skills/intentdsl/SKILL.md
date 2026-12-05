@@ -55,7 +55,6 @@ require changes to those components.
   a remote host). Avoid copying machine settings into operator code.
 - Use the default `scope="operator"`: prepared complete computation, with CUDA
   Graph replay and timing event nodes inside the graph, or in-process native CPU/CNRT timing.
-  The Bench device layer automatically serializes access via `/tmp/compilerinfra-<device>.lock`.
   Reset and cache flushing are outside the measured graph; mutable inputs are restored
   in their existing buffers. All algorithm-required kernels and state updates remain
   inside. Graph submission is outside the device timing events.
@@ -108,8 +107,7 @@ limits or shape specialization.
 All runs default to the XDG state root (`${XDG_STATE_HOME:-~/.local/state}/intent-bench`,
 overridable via `INTENT_BENCH_OUTPUT_ROOT` or `config.json`). Each run writes to a fresh
 `runs/<id>/` directory and atomically updates the `latest` symlink without deleting
-previous runs. Device locks live at `/tmp/compilerinfra-<device>.lock` and are acquired
-automatically by the Bench device layer. Do not add output locations in the Intent
+previous runs. Do not add output locations in the Intent
 checkout or ad-hoc /tmp trees. check_mainline selects its backend explicitly.
 
 When MCP tools are not connected, the same capabilities are available through

@@ -26,7 +26,7 @@ from compilerinfra_bench import (
     synchronize_call,
 )
 
-from .model import Case, DeviceBusy, Environment, Implementation, Measurement, Result, Workload
+from .model import Case, Environment, Implementation, Measurement, Result, Workload
 from .trees import clone
 
 
@@ -74,10 +74,7 @@ def execute_dual_oracle(
             reference_call = workload.oracle.prepare(case, clone(inputs), env)
             if reference_call.compile:
                 reference_call.compile()
-            with device_window(
-                reference_call.device,
-                busy_error=DeviceBusy,
-            ):
+            with device_window(reference_call.device):
                 reset_call(reference_call)
                 reference_call.launch()
                 synchronize_call(reference_call)
@@ -97,10 +94,7 @@ def execute_dual_oracle(
                 fp64_call = workload.oracle.prepare(case, promoted_inputs, target_env)
                 if fp64_call.compile:
                     fp64_call.compile()
-                with device_window(
-                    fp64_call.device,
-                    busy_error=DeviceBusy,
-                ):
+                with device_window(fp64_call.device):
                     reset_call(fp64_call)
                     fp64_call.launch()
                     synchronize_call(fp64_call)
@@ -355,9 +349,6 @@ def _benchmark_impl(
             try:
                 if input_error is not None:
                     raise input_error
-                if isinstance(oracle_error, DeviceBusy):
-                    row.stage = "correctness"
-                    raise oracle_error
                 row.stage = "prepare"
                 if observer:
                     observer(row)
@@ -389,7 +380,6 @@ def _benchmark_impl(
                 with execute_timed_stages(
                     call,
                     settings,
-                    busy_error=DeviceBusy,
                     on_stage=_on_stage,
                 ) as (timed_stages, samples, method_name):
                     row.stages_seconds.update(timed_stages)

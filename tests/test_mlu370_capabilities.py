@@ -544,6 +544,11 @@ def test_mlu370_allows_moe_expert_projection_and_batched_gemm_and_mlu590_bf16():
     mlu370_env = Environment(name="mlu370", device="mlu:0", options={"mlu_arch": "mtp_372"})
     mlu590_env = Environment(name="mlu590", device="mlu:0", options={"mlu_arch": "mtp_592"})
     bf16_case = Case("T2048-E8-top2-4096x14336-bf16", {})
+    assert classify_mlu_reference_gap(
+        "program/attention", implementation="torch", device="mlu:0", env=mlu370_env,
+        case=Case("attention-bf16~dtype-float16", {"dtype": "float16"}),
+        inputs=(np.ones(1, dtype=np.float16),),
+    ) is None
 
     assert (
         classify_mlu_reference_gap(

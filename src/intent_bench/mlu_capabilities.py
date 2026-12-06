@@ -156,26 +156,29 @@ def _iter_leaves(values: Any) -> Iterable[Any]:
 
 
 def _extract_input_dtypes(inputs: Any, case: Any = None) -> set[str]:
-    found: set[str] = set()
-    if inputs is not None:
-        for leaf in _iter_leaves(inputs):
-            dt = getattr(leaf, "dtype", None)
-            if dt is None:
-                continue
-            s = str(dt).lower()
-            if "bfloat16" in s or s == "bf16":
-                found.add("bf16")
-            elif "float8_e4m3" in s or "f8e4m3" in s or "float8_e5m2" in s or "f8e5m2" in s:
-                found.add("fp8")
-            elif "int8" in s and "uint8" not in s:
-                found.add("i8")
-    if case is not None:
-        cname = str(getattr(case, "name", "")).lower()
-        if "bf16" in cname or "bfloat16" in cname:
-            found.add("bf16")
-        if "fp8" in cname or "e4m3" in cname:
-            found.add("fp8")
-    return found
+    def dtype_name(dtype: Any) -> str:
+        name = str(dtype).lower().removeprefix("torch.")
+        if name in {"bf16", "bfloat16"}:
+            return "bf16"
+        if "e4m3" in name or "e5m2" in name:
+            return "fp8"
+        return name
+
+    bound = {dtype_name(v.dtype) for v in _iter_leaves(inputs)
+             if getattr(v, "dtype", None) is not None}
+    if bound:
+        return bound
+    declared = getattr(case, "parameters", {}).get("dtype")
+    if declared:
+        return {dtype_name(declared)}
+    name = str(getattr(case, "name", "")).lower()
+    if "~dtype-" in name:
+        return {dtype_name(name.split("~dtype-", 1)[1])}
+    if "bf16" in name or "bfloat16" in name:
+        return {"bf16"}
+    if "fp8" in name or "e4m3" in name:
+        return {"fp8"}
+    return set()
 
 
 def _has_privateuse1_kernel(op_name: str) -> bool | None:
@@ -233,13 +236,10 @@ def classify_mlu_reference_gap(
         dtypes = _extract_input_dtypes(inputs, case)
         if short == "fp8_gemm" or "fp8" in dtypes:
             return GAP_FP8_UNSUPPORTED
-        if "bf16" in dtypes or short in (
-            "attention",
-            "gated_delta",
-            "mamba_chunk_state",
-            "swiglu",
-            "rms_norm_backward",
-        ):
+        default_bf16 = short in {
+            "attention", "gated_delta", "mamba_chunk_state", "swiglu", "rms_norm_backward",
+        }
+        if "bf16" in dtypes or (not dtypes and default_bf16):
             if (w, implementation) not in _MTP372_NATIVE_BF16_EAGER_WORKLOADS and (
                 f"program/{short}",
                 implementation,
@@ -309,6 +309,9 @@ def infer_unpaired_capability_reason(
         return (GAP_INT8_INT32_GEMM.reason, GAP_INT8_INT32_GEMM.detail)
     if w in ("group7/triangular_solve", "program/cholesky"):
         return (GAP_LINALG_NO_DEVICE_KERNEL.reason, GAP_LINALG_NO_DEVICE_KERNEL.detail)
-    if w in _MTP372_UNPAIRED_BF16_WORKLOADS or "bf16" in case.lower():
+    dtype_variant = case.lower().partition("~dtype-")[2]
+    if dtype_variant and dtype_variant not in {"bf16", "bfloat16"}:
+        return None
+    if dtype_variant or w in _MTP372_UNPAIRED_BF16_WORKLOADS or "bf16" in case.lower():
         return (GAP_BF16_NON_MATMUL.reason, GAP_BF16_NON_MATMUL.detail)
     return None

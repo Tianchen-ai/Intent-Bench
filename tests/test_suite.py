@@ -16,6 +16,35 @@ def test_worker_timeout_keeps_buffered_output(tmp_path):
     assert "entered compile" in log.read_text()
     assert "worker timed out" in log.read_text()
 
+def test_worker_restores_candidate_after_python_launcher(tmp_path):
+    import json
+    import sys
+    from intent_bench.execution import Workspace, _WORKER_ENTRY
+
+    launcher = tmp_path / "launcher"
+    launcher.write_text(
+        'export INTENTDSL_LIBRARY=/installed/libintentdsl.so PYTHONPATH=/installed/site\n'
+        'exec "$@"\n'
+    )
+    site = tmp_path / "candidate"
+    package = site / "intent_bench"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    (package / "worker.py").write_text(
+        "import os, sys\n"
+        "print(os.environ['INTENTDSL_LIBRARY'])\n"
+        "print(os.environ['PYTHONPATH'])\n"
+        "print(sys.argv[1])\n"
+    )
+    library = str(tmp_path / "candidate.so")
+    workspace = Workspace(Environment(launcher=("sh", str(launcher))), directory=tmp_path)
+    log = tmp_path / "worker.log"
+    args = [sys.executable, "-c", _WORKER_ENTRY, json.dumps([[str(site)], library, "request.json"])]
+    assert workspace.run(args, timeout=5, log=log) == 0
+    assert log.read_text().splitlines()[-3:] == [
+        library, f"{site}:/installed/site", "request.json",
+    ]
+
 
 def test_failed_rerun_does_not_reuse_a_previous_success(tmp_path,monkeypatch):
     from intent_bench.execution import Workspace

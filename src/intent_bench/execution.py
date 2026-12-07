@@ -17,6 +17,21 @@ _NO_REMOTE_MSG = (
     "and run intent-bench in-place"
 )
 
+# A device's Python launcher may set its own loader and module paths. Bind
+# the request after the launcher has run and before importing the worker.
+_WORKER_ENTRY = """\
+import json, os, runpy, sys
+paths, library, request = json.loads(sys.argv[1])
+sys.path[:0] = paths
+os.environ["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(
+    path for path in paths + os.environ.get("PYTHONPATH", "").split(os.pathsep) if path
+))
+if library is not None:
+    os.environ["INTENTDSL_LIBRARY"] = library
+sys.argv = ["intent_bench.worker", request]
+runpy.run_module("intent_bench.worker", run_name="__main__", alter_sys=True)
+"""
+
 
 class Workspace:
     def __init__(self, environment, *, directory=None):
@@ -130,8 +145,18 @@ def dispatch_request(request):
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "TMPDIR": str(temporary),
             }
+            python_paths = list(dict.fromkeys([
+                *(str(Path(path).resolve()) for path in
+                  worker_env.get("PYTHONPATH", "").split(os.pathsep) if path),
+                str(Path(__file__).resolve().parent.parent),
+            ]))
+            library = (environment.options.get("compilerinfra", {}).get("library")
+                       or environment.compiler or worker_env.get("INTENTDSL_LIBRARY") or None)
+            if library is not None:
+                library = str(Path(library).expanduser().resolve())
             code = workspace.run(
-                [workspace.python, "-m", "intent_bench.worker", str(payload)],
+                [workspace.python, "-c", _WORKER_ENTRY,
+                 json.dumps([python_paths, library, str(payload)])],
                 timeout=request.timeout,
                 log=output / "worker.log",
                 environment=worker_env,

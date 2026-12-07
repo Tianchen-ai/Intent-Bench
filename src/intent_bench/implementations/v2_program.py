@@ -519,7 +519,7 @@ def bind_definition(
     kernel = intentdsl.jit(
         definition,
         backend=backend,
-        library=options.get("library"),
+        library=options.get("library") or env.compiler,
         configuration=cfg,
         **math_kwargs,
     )

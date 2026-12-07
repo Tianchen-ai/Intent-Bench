@@ -40,7 +40,7 @@ def product_exits(env=None) -> dict[str, ExitSpec]:
         return _OVERRIDE_EXITS
     if env is not None:
         ci_opts = env.options.get("compilerinfra", {})
-        lib = ci_opts.get("library")
+        lib = ci_opts.get("library") or env.compiler
         cfg = ci_opts.get("configuration")
         if lib is not None or cfg is not None:
             return discover_product_exits(

@@ -241,6 +241,113 @@ _EXIT_DISPLAY_META: tuple[tuple[str, str, str], ...] = (
     ("weft", "Weft", "Xeon 8470Q"),
 )
 
+_DEVICE_DISPLAY_LABELS: dict[str, str] = {
+    "5090d": "RTX 5090 D",
+    "mlu370": "MLU370",
+    "x86-mojo": "Xeon 8470Q",
+    "x86-weft": "Xeon 8470Q",
+    "sg2044": "SG2044",
+    "rvv-v100": "SpacemiT V100",
+    "k1": "SpacemiT K1",
+    "k3-x100": "SpacemiT K3 (X100)",
+    "k3-a100": "SpacemiT K3 (A100)",
+}
+
+_DEVICE_ORDER: tuple[str, ...] = (
+    "5090d",
+    "mlu370",
+    "x86-mojo",
+    "x86-weft",
+    "sg2044",
+    "rvv-v100",
+    "k1",
+    "k3-x100",
+    "k3-a100",
+)
+
+_LEGACY_DEVICES: frozenset[str] = frozenset({"5090d", "mlu370", "x86-mojo", "x86-weft"})
+_RISCV_DEVICES: tuple[str, ...] = ("sg2044", "rvv-v100", "k1", "k3-x100", "k3-a100")
+
+
+def _order_devices(devices: Sequence[str] | Mapping[str, Any]) -> list[str]:
+    present = list(devices)
+    present_set = set(present)
+    ordered = [dev for dev in _DEVICE_ORDER if dev in present_set]
+    known = set(ordered)
+    for dev in present:
+        if dev not in known:
+            ordered.append(dev)
+            known.add(dev)
+    return ordered
+
+
+def _format_hardware_phrase(devices: Sequence[str], *, lang: str) -> str:
+    dev_set = set(devices)
+    items: list[str] = []
+    if "5090d" in dev_set:
+        items.append("RTX 5090 D")
+    if "x86-mojo" in dev_set or "x86-weft" in dev_set:
+        items.append("Xeon 8470Q")
+    if "mlu370" in dev_set:
+        items.append("MLU370")
+
+    rv_present = [d for d in _RISCV_DEVICES if d in dev_set]
+    if rv_present:
+        rv_parts: list[str] = []
+        if "sg2044" in dev_set:
+            rv_parts.append("SG2044")
+        spacemit_parts: list[str] = []
+        if "rvv-v100" in dev_set:
+            spacemit_parts.append("V100")
+        if "k1" in dev_set:
+            spacemit_parts.append("K1")
+        if "k3-x100" in dev_set and "k3-a100" in dev_set:
+            spacemit_parts.append("K3")
+        elif "k3-x100" in dev_set:
+            spacemit_parts.append("K3 (X100)")
+        elif "k3-a100" in dev_set:
+            spacemit_parts.append("K3 (A100)")
+        if spacemit_parts:
+            sep = " / " if lang == "zh" else "/"
+            rv_parts.append("SpacemiT " + sep.join(spacemit_parts))
+        if lang == "zh":
+            items.append(f"RISC-V 平台（{'、'.join(rv_parts)}）")
+        else:
+            items.append(f"RISC-V targets ({', '.join(rv_parts)})")
+
+    known = set(_DEVICE_ORDER)
+    seen_extra: set[str] = set()
+    for dev in devices:
+        if dev not in known and dev not in seen_extra:
+            items.append(_DEVICE_DISPLAY_LABELS.get(dev, dev))
+            seen_extra.add(dev)
+
+    if not items:
+        return "RTX 5090 D、Xeon 8470Q 与 MLU370" if lang == "zh" else "RTX 5090 D, Xeon 8470Q, and MLU370"
+    if lang == "zh":
+        if len(items) == 1:
+            return items[0]
+        return "、".join(items[:-1]) + " 与 " + items[-1]
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return f"{items[0]} and {items[1]}"
+    return ", ".join(items[:-1]) + ", and " + items[-1]
+
+
+def _format_unpaired_breakdown(unpaired_by_device: Mapping[str, int], *, lang: str) -> str:
+    rv_set = set(_RISCV_DEVICES)
+    grouped: dict[str, int] = {}
+    for dev in _order_devices(unpaired_by_device):
+        cnt = unpaired_by_device[dev]
+        if cnt <= 0:
+            continue
+        label = "RISC-V" if dev in rv_set else _DEVICE_DISPLAY_LABELS.get(dev, dev)
+        grouped[label] = grouped.get(label, 0) + cnt
+    if lang == "zh":
+        return "、".join(f"{label} {cnt} 项" for label, cnt in grouped.items())
+    return ", ".join(f"{cnt} on {label}" for label, cnt in grouped.items())
+
 
 def default_scoreboard_csv_path() -> Path:
     """Return the authoritative v0.6 scoreboard CSV path in an Intent-Bench checkout."""
@@ -252,14 +359,32 @@ def summarize_scoreboard_csv(csv_path: Path | str) -> dict[str, Any]:
     with Path(csv_path).open(encoding="utf-8", newline="") as f:
         rows = list(csv.DictReader(f))
     by_exit: dict[str, dict[str, int]] = {}
+    raw_by_exit_device: dict[str, dict[str, dict[str, int]]] = {}
+    raw_unpaired_by_device: dict[str, int] = {}
     for row in rows:
         ex = row["exit"]
+        dev = row.get("device", "")
         bucket = by_exit.setdefault(ex, {"快": 0, "平": 0, "慢": 0, "无有效对照": 0})
+        dev_bucket = raw_by_exit_device.setdefault(ex, {}).setdefault(
+            dev, {"快": 0, "平": 0, "慢": 0, "无有效对照": 0}
+        )
         cls = row.get("classification", "")
         if cls in ("快", "平", "慢"):
             bucket[cls] += 1
+            dev_bucket[cls] += 1
         else:
             bucket["无有效对照"] += 1
+            dev_bucket["无有效对照"] += 1
+            raw_unpaired_by_device[dev] = raw_unpaired_by_device.get(dev, 0) + 1
+    by_exit_device = {
+        ex: {dev: dev_map[dev] for dev in _order_devices(dev_map)}
+        for ex, dev_map in raw_by_exit_device.items()
+    }
+    unpaired_by_device = {
+        dev: raw_unpaired_by_device[dev]
+        for dev in _order_devices(raw_unpaired_by_device)
+        if raw_unpaired_by_device[dev] > 0
+    }
     totals = {k: sum(b[k] for b in by_exit.values()) for k in ("快", "平", "慢", "无有效对照")}
     total_calls = sum(totals.values())
     paired_calls = totals["快"] + totals["平"] + totals["慢"]
@@ -268,6 +393,8 @@ def summarize_scoreboard_csv(csv_path: Path | str) -> dict[str, Any]:
         "paired_calls": paired_calls,
         "totals": totals,
         "by_exit": by_exit,
+        "by_exit_device": by_exit_device,
+        "unpaired_by_device": unpaired_by_device,
     }
 
 
@@ -336,9 +463,15 @@ def render_readme_scoreboard_summary(
     """Render the marked scoreboard summary paragraph and per-exit table for READMEs and site pages."""
     totals = summary["totals"]
     by_exit = summary["by_exit"]
+    by_exit_device = summary.get("by_exit_device")
     total_calls = summary["total_calls"]
     paired = summary["paired_calls"]
     fast, tied, slow, unp = totals["快"], totals["平"], totals["慢"], totals["无有效对照"]
+
+    has_extra_devices = bool(by_exit_device) and any(
+        len(dev_map) > 1 or any(dev not in _LEGACY_DEVICES for dev in dev_map)
+        for dev_map in by_exit_device.values()
+    )
 
     ordered_exits = [m for m in _EXIT_DISPLAY_META if m[0] in by_exit]
     known = {m[0] for m in ordered_exits}
@@ -346,12 +479,49 @@ def render_readme_scoreboard_summary(
         if ex not in known:
             ordered_exits.append((ex, ex, "—"))
 
+    if has_extra_devices:
+        present_devices: list[str] = []
+        seen_devs: set[str] = set()
+        for ex_key, _, _ in ordered_exits:
+            for dev in _order_devices(by_exit_device.get(ex_key, ())):
+                if dev not in seen_devs:
+                    present_devices.append(dev)
+                    seen_devs.add(dev)
+        hw_phrase = _format_hardware_phrase(present_devices, lang=lang)
+        raw_unp_by_dev = summary.get("unpaired_by_device")
+        if raw_unp_by_dev is None:
+            derived_unp: dict[str, int] = {}
+            for dev_map in by_exit_device.values():
+                for dev, bucket in dev_map.items():
+                    if bucket.get("无有效对照", 0) > 0:
+                        derived_unp[dev] = derived_unp.get(dev, 0) + bucket["无有效对照"]
+            unp_by_dev: Mapping[str, int] = derived_unp
+        else:
+            unp_by_dev = {d: c for d, c in raw_unp_by_dev.items() if c > 0}
+        only_mlu_unpaired = not unp_by_dev or set(unp_by_dev.keys()) <= {"mlu370"}
+    else:
+        hw_phrase = "RTX 5090 D、Xeon 8470Q 与 MLU370" if lang == "zh" else "RTX 5090 D, Xeon 8470Q, and MLU370"
+        unp_by_dev = {}
+        only_mlu_unpaired = True
+
     if lang == "zh":
+        zh_after_hw = "" if hw_phrase.endswith("）") else " "
         lead = (
-            f"在 RTX 5090 D、Xeon 8470Q 与 MLU370 上，本计分板（[逐行 CSV]({csv_link}) · [无对照核查明细]({unpaired_csv_link})）覆盖 "
+            f"在 {hw_phrase}{zh_after_hw}上，本计分板（[逐行 CSV]({csv_link}) · [无对照核查明细]({unpaired_csv_link})）覆盖 "
             if self_page
-            else f"在 RTX 5090 D、Xeon 8470Q 与 MLU370 上，[同语义计分板]({md_link})（[逐行 CSV]({csv_link})）覆盖 "
+            else f"在 {hw_phrase}{zh_after_hw}上，[同语义计分板]({md_link})（[逐行 CSV]({csv_link})）覆盖 "
         )
+        if only_mlu_unpaired:
+            unpaired_clause = (
+                f"另有 **{unp} 项**位于 MLU370，"
+                "因 CNNL / `torch_mlu` 缺少 BF16、FP8、INT32 输出或设备端线性代数原语而无同语义设备对照"
+            )
+        else:
+            breakdown = _format_unpaired_breakdown(unp_by_dev, lang="zh")
+            unpaired_clause = (
+                f"另有 **{unp} 项**因目标设备或成熟库缺少同语义原语/算子或候选超时而无同设备对照："
+                f"{breakdown}，逐项原因见无对照核查明细"
+            )
         tail = (
             "主对照统一取同设备上最快的成熟实现（包括 Inductor、库 kernel 与 eager），且候选与编译输出均须通过数值判据。"
             if self_page
@@ -363,8 +533,7 @@ def render_readme_scoreboard_summary(
         para = (
             lead
             + f"**{total_calls} 项完整调用**，其中 **{paired} 项**具有同设备、同数值口径参照："
-            f"**{fast} 快、{tied} 平、{slow} 慢**（按三轮交错测量的四分位离散度判定；另有 **{unp} 项**位于 MLU370，"
-            "因 CNNL / `torch_mlu` 缺少 BF16、FP8、INT32 输出或设备端线性代数原语而无同语义设备对照）。"
+            f"**{fast} 快、{tied} 平、{slow} 慢**（按三轮交错测量的四分位离散度判定；{unpaired_clause}）。"
             + tail
         )
         lines = [
@@ -375,11 +544,22 @@ def render_readme_scoreboard_summary(
         ]
     else:
         lead = (
-            f"Across RTX 5090 D, Xeon 8470Q, and MLU370, this same-semantics scoreboard "
+            f"Across {hw_phrase}, this same-semantics scoreboard "
             f"([per-row CSV]({csv_link}) · [unpaired audit CSV]({unpaired_csv_link})) evaluates "
             if self_page
-            else f"Across RTX 5090 D, Xeon 8470Q, and MLU370, the [same-semantics scoreboard]({md_link}) ([per-row CSV]({csv_link})) evaluates "
+            else f"Across {hw_phrase}, the [same-semantics scoreboard]({md_link}) ([per-row CSV]({csv_link})) evaluates "
         )
+        if only_mlu_unpaired:
+            unpaired_clause = (
+                f"the remaining **{unp}** rows on MLU370 "
+                "have no same-semantics device reference because CNNL/`torch_mlu` lacks BF16, FP8, INT32-output, or device linear-algebra primitives"
+            )
+        else:
+            breakdown = _format_unpaired_breakdown(unp_by_dev, lang="en")
+            unpaired_clause = (
+                f"the remaining **{unp}** rows have no same-semantics device reference because target libraries "
+                f"lack matching primitives or all CPU candidates timed out—{breakdown}; see the unpaired audit CSV"
+            )
         tail = (
             "Each row's primary baseline is the fastest mature implementation available on the same device—including Inductor (`torch.compile`), "
             "library kernels, and eager execution—with every candidate required to pass the numerical criteria."
@@ -393,8 +573,7 @@ def render_readme_scoreboard_summary(
             lead
             + f"**{total_calls} complete calls**, of which **{paired}** "
             f"have a same-device reference under matching numerical semantics: **{fast} faster, {tied} tied, and {slow} slower** "
-            f"(classified from the interquartile spread across three interleaved rounds; the remaining **{unp}** rows on MLU370 "
-            "have no same-semantics device reference because CNNL/`torch_mlu` lacks BF16, FP8, INT32-output, or device linear-algebra primitives). "
+            f"(classified from the interquartile spread across three interleaved rounds; {unpaired_clause}). "
             + tail
         )
         lines = [
@@ -404,8 +583,17 @@ def render_readme_scoreboard_summary(
             "|---|---|---:|---:|---:|---:|",
         ]
     for ex_key, label, dev_label in ordered_exits:
-        b = by_exit[ex_key]
-        lines.append(f"| {label} | {dev_label} | {b['快']} | {b['平']} | {b['慢']} | {b['无有效对照']} |")
+        if has_extra_devices and ex_key in by_exit_device:
+            dev_map = by_exit_device[ex_key]
+            for dev_key in _order_devices(dev_map):
+                b = dev_map[dev_key]
+                row_dev_label = _DEVICE_DISPLAY_LABELS.get(dev_key, dev_key or dev_label)
+                lines.append(
+                    f"| {label} | {row_dev_label} | {b['快']} | {b['平']} | {b['慢']} | {b['无有效对照']} |"
+                )
+        else:
+            b = by_exit[ex_key]
+            lines.append(f"| {label} | {dev_label} | {b['快']} | {b['平']} | {b['慢']} | {b['无有效对照']} |")
     return "\n".join(lines)
 
 

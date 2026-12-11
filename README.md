@@ -57,6 +57,29 @@ python -m pip install "intentdsl[cpu]" intentdsl-bench
 intentdsl doctor --backend weft
 ```
 
+需要评测源码版本时，在目标机自己的工作目录检出 `compilerinfra`、`triton-weft`、`Intent` 和 `Intent-Bench`，记下各仓的提交。使用能导入同机参照库的 Python 创建虚拟环境。以下命令从四个源码目录的父目录执行，假定 CMake 能找到 Intent 使用的 LLVM/MLIR SDK。
+
+```sh
+python3 -m venv --system-site-packages .venv
+. .venv/bin/activate
+cmake -S compilerinfra -B sdk-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCOMPILERINFRA_LINK_MLIR_DYLIB=OFF -DCMAKE_INSTALL_LIBDIR=lib \
+  -DCMAKE_INSTALL_PREFIX="$PWD/sdk"
+cmake --build sdk-build --parallel 4
+cmake --install sdk-build
+export CMAKE_PREFIX_PATH="$PWD/sdk${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+export WEFT_SHA="$(git -C triton-weft rev-parse HEAD)" CI_ROOT="$PWD/.build-cache"
+bash Intent/.github/scripts/install-weft.sh "$PWD/triton-weft"
+python -m pip install ./compilerinfra/python ./compilerinfra/bench
+python -m pip install ./Intent ./Intent-Bench
+export INTENT_ROOT="$PWD/Intent"
+intent-bench describe softmax
+intent-bench run softmax --env Intent-Bench/examples/environments/cpu.json \
+  --case 64x1024-float32 --impl intent-v2:weft,torch --baseline torch
+```
+
+构建 weft-core 时可用 `LLVM_SYSPATH` 指定其原生 LLVM SDK。如果已有与 `WEFT_SHA`、本机架构和 Python ABI 匹配的原生 wheel，可直接用虚拟环境的 `python -m pip install /path/to/weft_core-…whl` 安装。用 `describe` 核对所测 case 与参照名称，再从本次运行的 `results.json` 读取双方的数值状态、热执行中位数和干扰告警。
+
 输出根目录默认遵循 XDG 规范（`${XDG_STATE_HOME:-~/.local/state}/intent-bench`），也可通过 `INTENT_BENCH_OUTPUT_ROOT`、`--output-root` 或 `~/.config/intent-bench/config.json` 中的 `{"output_root":"/absolute/path"}` 覆盖。
 `--impl` 必填，baseline 必须是本次显式选择的实现之一；它与数值 oracle 独立。
 同一原生 baseline 可以与多个 Intent 后端比较。Torch 只是按需选择的独立实现，

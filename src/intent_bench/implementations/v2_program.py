@@ -75,6 +75,9 @@ def prepare(name, backend, case, values, env):
 
             blocks = torch.full((EXPERT_BLOCKS,), -1, device=device, dtype=torch.int32)
         call = bind("moe_alignment_into", backend, (*args, blocks), env, device)
+        # The caller's blocks buffer is only written. The program initializes
+        # its counters and routes on each launch before reading them.
+        call.replayable = True
         raw_result = call.result
 
         def _check_moe_tail():
@@ -603,6 +606,7 @@ def bind_definition(
         reset=reset,
         metadata=metadata,
         sentinel_guard=guard,
+        replayable=not original,
         permissions=lambda: extract_v2_permissions(kernel, call, args, backend),
         provenance=lambda: extract_v2_provenance(
             kernel, call, env, backend, artifact_file=options.get("artifact_file")

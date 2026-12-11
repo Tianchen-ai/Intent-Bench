@@ -107,6 +107,7 @@ class PreparedCall:
     sentinel_guard: Any = None
     permissions: Any = None
     provenance: Any = None
+    replayable: bool = False
 
     def __post_init__(self):
         self.scopes = tuple("operator" if scope == "prepared_call" else scope for scope in self.scopes)

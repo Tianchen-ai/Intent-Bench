@@ -26,7 +26,7 @@ from compilerinfra_bench import (
     synchronize_call,
 )
 
-from .model import Case, Environment, Implementation, Measurement, Result, Workload
+from .model import Case, Environment, Implementation, Measurement, PreparedCall, Result, Workload
 from .trees import clone
 
 
@@ -186,6 +186,50 @@ def resolve_tolerance_spec(workload: Workload, case: Case, inputs: Any, call_tol
     if call_tol is not None:
         return call_tol
     return oracle_tol
+
+
+def _batch_short_cuda_graph(call: PreparedCall, settings: Measurement) -> Measurement:
+    if (not settings.enabled or settings.scope != "operator" or
+            settings.method not in ("auto", "cuda_graph") or settings.cache != "warm" or
+            not call.device.startswith("cuda") or call.native_measure is not None or
+            (call.reset is not None and not call.replayable)):
+        return settings
+
+    adapter = find_device_adapter(call.device)
+    floor_us = adapter.timer_floor_us(call.device, "cuda_graph")
+    launches = None
+    launch = call.launch
+
+    def measure(sampling):
+        nonlocal launches
+        graph_settings = replace(sampling, method="cuda_graph")
+        if launches is None:
+            # Triton testing.do_bench and do_bench_cudagraph first estimate
+            # latency with CUDA events; the latter captures multiple calls
+            # between a pair of events and divides by the replay count.
+            # https://github.com/triton-lang/triton/blob/main/python/triton/testing.py
+            pilot, _ = measure_call(call, replace(graph_settings, samples=5, warmup=1))
+            single_us = float(np.median(pilot)) * 1000
+            # Batch durations within 64 event quanta (32 us on CUDA), where
+            # the single-call clock contributes a material relative error.
+            launches = 32 if single_us <= 64 * floor_us else 1
+
+        def launch_batch():
+            for _ in range(launches):
+                launch()
+
+        graph_call = replace(call, launch=launch_batch) if launches > 1 else call
+        samples, _ = measure_call(graph_call, graph_settings)
+        call.metadata["graph_calls_per_replay"] = launches
+        if launches > 1:
+            call.metadata["timer_floor_us"] = floor_us / launches
+            call.timing = "cuda_graph_batch"
+        else:
+            call.timing = "cuda_graph"
+        return [duration / launches for duration in samples]
+
+    call.native_measure = measure
+    return replace(settings, method="native")
 
 
 def benchmark(
@@ -377,9 +421,10 @@ def _benchmark_impl(
                     if observer:
                         observer(row)
 
+                execution_settings = _batch_short_cuda_graph(call, settings)
                 with execute_timed_stages(
                     call,
-                    settings,
+                    execution_settings,
                     on_stage=_on_stage,
                 ) as (timed_stages, samples, method_name):
                     row.stages_seconds.update(timed_stages)
@@ -399,6 +444,10 @@ def _benchmark_impl(
                             if settings.throughput == "gbps" and "bytes" in work:
                                 row.metrics["gbps"] = work["bytes"] / row.median_ms / 1e6
                     row.stage = "correctness"
+                    if call.metadata.get("graph_calls_per_replay", 1) > 1:
+                        reset_call(call)
+                        call.launch()
+                        synchronize_call(call)
                     perms = call.permissions() if callable(call.permissions) else (call.permissions or {})
                     if perms:
                         row.metadata["numerical_permissions"] = perms

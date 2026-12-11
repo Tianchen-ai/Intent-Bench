@@ -87,6 +87,34 @@ def test_gpu_graph_refuses_to_change_device_or_timing_method():
         measure_call(call,Measurement("cuda_graph",1,0))
 
 
+def test_short_graph_batches_only_replayable_warm_calls(monkeypatch):
+    from intent_bench import engine
+
+    class Adapter:
+        def timer_floor_us(self, device, method):
+            return 0.5
+
+    launches = []
+    call = PreparedCall(lambda: launches.append(1), lambda: None, reset=lambda: None,
+                        device="cuda:0")
+    monkeypatch.setattr(engine, "find_device_adapter", lambda _: Adapter())
+
+    def measure(prepared, settings):
+        launches.clear()
+        prepared.launch()
+        return [len(launches) * 0.010] * settings.samples, "cuda_graph"
+
+    monkeypatch.setattr(engine, "measure_call", measure)
+    settings = Measurement(method="cuda_graph", samples=3, warmup=0, cache="warm")
+    assert engine._batch_short_cuda_graph(call, settings) is settings
+    call.replayable = True
+    timed = engine._batch_short_cuda_graph(call, settings)
+    assert timed.method == "native"
+    assert call.native_measure(timed) == [0.010] * settings.samples
+    assert len(launches) == 32
+    assert call.metadata["timer_floor_us"] == 0.5 / len(launches)
+
+
 def test_check_only_does_not_call_a_timer():
     def prepare(case,args,env):
         def timer(settings):raise AssertionError('timer must not run')

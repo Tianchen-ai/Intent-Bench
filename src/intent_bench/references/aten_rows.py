@@ -1,4 +1,6 @@
 """ATen reference compositions at author rounding points."""
+
+from ..oracle import author_round
 from functools import partial
 
 
@@ -69,6 +71,7 @@ def bucketed_norm_backward(x, dy, gain, mean, inv, inverse_width):
     buckets = 128
     dw = x.new_zeros((buckets, x.shape[1]))
     db = torch.zeros_like(dw)
+    narrow = x.dtype not in (torch.float32, torch.float64)
     for offset in range(0, x.shape[0], buckets):
         rows = slice(offset, offset + buckets)
         norm = (x[rows].float() - mean[rows, None]) * inv[rows, None]
@@ -78,8 +81,13 @@ def bucketed_norm_backward(x, dy, gain, mean, inv, inverse_width):
         projection = (norm * weighted).sum(-1, keepdim=True) * inverse_width
         dx[rows] = ((weighted - center - norm * projection) * inv[rows, None]).to(x.dtype)
         active = grad.shape[0]
-        dw[:active] = dw[:active].float() + (grad * norm).to(x.dtype).float()
-        db[:active] = db[:active].float() + grad
+        term = grad * norm
+        if narrow:
+            term = author_round(term, x.dtype).float()
+        weight_sum = dw[:active].float() + term
+        bias_sum = db[:active].float() + grad
+        dw[:active] = author_round(weight_sum, x.dtype) if narrow else weight_sum
+        db[:active] = author_round(bias_sum, x.dtype) if narrow else bias_sum
     return dx, dw.float().sum(0), db.float().sum(0)
 
 
@@ -125,13 +133,16 @@ def grouped_split_decode(q, keys, values, scale):
     b, h, _, d = q.shape
     groups = keys.shape[1]
     query = q.float().reshape(b, groups, h // groups, d)
+    narrow = q.dtype not in (torch.float32, torch.float64)
     partials, logs = [], []
     for k, v in zip(keys.split(256, dim=2), values.split(256, dim=2)):
         score = (query @ k.float().transpose(-2, -1)) * scale
         peak = score.amax(dim=-1, keepdim=True)
         w = (score - peak).exp()
         mass = w.sum(dim=-1, keepdim=True)
-        partials.append(((w.to(q.dtype).float() @ v.float()) * mass.reciprocal()).to(q.dtype))
+        rounded_weights = author_round(w, q.dtype).float() if narrow else w
+        partial = (rounded_weights @ v.float()) * mass.reciprocal()
+        partials.append(author_round(partial, q.dtype) if narrow else partial)
         logs.append((peak + mass.log()).squeeze(-1))
     split_weights = torch.stack(logs, dim=-1).softmax(dim=-1)
     out = (torch.stack(partials, dim=-2).float() * split_weights.unsqueeze(-1)).sum(dim=-2)
@@ -166,7 +177,8 @@ def paged_gqa(q, keys, values, pages, table, lengths, cuts, scale):
             peak = score.amax(-1, keepdim=True)
             w = (score - peak).exp2()
             mass = w.sum(-1, keepdim=True)
-            pieces.append((w.half().float() @ v) * mass.reciprocal())
+            rounded_weights = w if values.dtype in (torch.float32, torch.float64) else author_round(w, values.dtype).float()
+            pieces.append((rounded_weights @ v) * mass.reciprocal())
             logs.append(peak + mass.log() * math.log2(math.e))
         if pieces:
             lse = torch.stack(logs)
@@ -222,7 +234,8 @@ def paged_split_decode(q, qr, latent_cache, rope_cache, offsets, table, lengths,
             peak = scores.amax(-1, keepdim=True)
             w = (scores - peak).exp()
             mass = w.sum(-1, keepdim=True)
-            partial.append((w.half().float() @ key) * mass.reciprocal())
+            rounded_weights = w if q.dtype in (torch.float32, torch.float64) else author_round(w, q.dtype).float()
+            partial.append((rounded_weights @ key) * mass.reciprocal())
             log_mass.append(peak + mass.log())
         logs = torch.stack(log_mass, dim=0)
         weights = (logs - logs.amax(0)).exp()
@@ -234,9 +247,12 @@ def paged_split_decode(q, qr, latent_cache, rope_cache, offsets, table, lengths,
 def row_attention(kind, q, k, v, *parameters):
     import math
     import torch
-    rows, tokens = q.shape[2], k.shape[2]
+
+    output_shape = (*q.shape[:-1], v.shape[-1])
+    rows, tokens = q.shape[-2], k.shape[-2]
     if not tokens:
-        return q.new_zeros((*q.shape[:-1], v.shape[-1]))
+        return q.new_zeros(output_shape)
+    q, k, v = (x.reshape(-1, *x.shape[-3:]) for x in (q, k, v))
     axis = torch.arange(tokens, device=q.device)[None, :] - torch.arange(rows, device=q.device)[:, None]
     mask = axis > 0
     scale = parameters[-1] if kind != "window" else parameters[0]
@@ -244,22 +260,36 @@ def row_attention(kind, q, k, v, *parameters):
         mask = mask | (axis <= -parameters[1])
     out = q.new_empty((*q.shape[:-1], v.shape[-1]))
     group = q.shape[1] // k.shape[1]
+    narrow = q.dtype not in (torch.float32, torch.float64)
+    base_two = kind != "unscaled" and narrow
     for batch in range(q.shape[0]):
         for head in range(q.shape[1]):
             raw = q[batch, head].float() @ k[batch, head // group].float().T
+            values = v[batch, head // group].float()
             if kind == "unscaled":
-                raw = raw.masked_fill(mask, -float("inf"))
-                weights = ((raw - raw.amax(-1, keepdim=True)) * scale).exp().masked_fill(mask, 0.)
+                scores = raw
             else:
                 scores = raw * scale
                 if kind == "alibi":
                     scores = scores + axis * parameters[0][head]
-                scores = (scores * math.log2(math.e)).masked_fill(mask, -float("inf"))
-                weights = (scores - scores.amax(-1, keepdim=True)).exp2().masked_fill(mask, 0.)
+            if base_two:
+                scores = scores * math.log2(math.e)
+            # max_num ignores NaNs in the maximum, but the weights still
+            # propagate NaNs on unmasked positions.
+            peak = scores.masked_fill(mask | scores.isnan(), -math.inf).amax(-1, keepdim=True)
+            centered = scores - peak
+            if kind == "unscaled":
+                centered = centered * scale
+            weights = (centered.exp2() if base_two else centered.exp()).masked_fill(mask, 0.)
             mass = weights.sum(-1, keepdim=True)
-            accumulated = weights.to(v.dtype).float() @ v[batch, head // group].float()
-            out[batch, head] = accumulated * mass.reciprocal()
-    return out
+            if not narrow and kind != "unscaled":
+                result = (weights / mass) @ values
+            else:
+                rounded = author_round(weights, v.dtype).float() if narrow else weights
+                inverse = torch.where(mass == 0, 0., mass.reciprocal())
+                result = (rounded @ values) * inverse
+            out[batch, head] = result
+    return out.reshape(output_shape)
 
 
 def mlu_bf16_expert_projection(x, offsets, routes, weights):
@@ -335,10 +365,13 @@ def flash_backward(q, k, v, out, dy, log2_lse, scale):
     scores = torch.matmul(query, key.transpose(-1, -2)) * (scale * math.log2(math.e))
     p = torch.exp2(scores - log2_lse.float().unsqueeze(-1)).masked_fill(~causal, 0.0)
     delta = (saved * grad).sum(dim=-1, keepdim=True)
-    ds = (p * (torch.matmul(grad, value.transpose(-1, -2)) - delta)).to(q.dtype).float()
+    ds = p * (torch.matmul(grad, value.transpose(-1, -2)) - delta)
+    if q.dtype not in (torch.float32, torch.float64):
+        ds = author_round(ds, q.dtype).float()
+        p = author_round(p, v.dtype).float()
     dq = (torch.matmul(ds, key) * scale).to(q.dtype)
     dk = (torch.matmul(ds.transpose(-1, -2), query) * scale).to(k.dtype)
-    dv = torch.matmul(p.to(v.dtype).float().transpose(-1, -2), grad).to(v.dtype)
+    dv = torch.matmul(p.transpose(-1, -2), grad).to(v.dtype)
     return dq, dk, dv
 
 

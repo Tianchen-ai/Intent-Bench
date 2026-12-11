@@ -32,6 +32,27 @@ def test_aliases_survive_input_copy():
     assert owner[1,4]!=101
 
 
+@pytest.mark.parametrize(("dtype_name", "precision", "subnormal"), [
+    ("bfloat16", 8, 2.0 ** -133),
+    ("float16", 11, 2.0 ** -24),
+])
+def test_author_round_feeds_rounded_bits_into_fp64_arithmetic(dtype_name, precision, subnormal):
+    torch = pytest.importorskip("torch")
+    from compilerinfra_bench import fp64_execution
+    from intent_bench.oracle import author_round
+
+    dtype = getattr(torch, dtype_name)
+    values = torch.tensor(
+        [1.0 + 2.0 ** -precision, 1.0 + 2.0 ** -precision + 2.0 ** -25, subnormal],
+        dtype=torch.float64,
+    )
+    with fp64_execution():
+        widened = author_round(values, dtype).float()
+        result = widened * 2.0
+    assert result.dtype == torch.float64
+    assert result.tolist() == [2.0, 2.0 + 2.0 ** (2 - precision), 2.0 * subnormal]
+
+
 def test_n_way_oracle_is_not_baseline():
     impls={name:callable_implementation(name,fn) for name,fn in {
         "good":lambda x:x+1,"also_good":lambda x:1+x,"wrong":lambda x:x+2}.items()}

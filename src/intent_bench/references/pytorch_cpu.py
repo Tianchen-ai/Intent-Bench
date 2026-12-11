@@ -1,5 +1,6 @@
 import numpy as np
 import torch
+from intent_bench.oracle import author_round
 from intent_bench.references.advanced import (
     flash_attention_bias as bench_flash_attention_bias,
     flash_attention_causal as bench_flash_attention_causal,
@@ -52,7 +53,7 @@ def dropout_residual_rms_norm(x, residual, weight, dnormalized, dresidual_out,
     uniform = (words >> 8).float() * (2. ** -24)
     keep_threshold = float(np.float32(keep_probability))
     keep = (uniform < keep_threshold).float()
-    summed = (x.float() * keep * inverse_keep_probability + residual.float()).to(x.dtype)
+    summed = _round_residual(x.float() * keep * inverse_keep_probability + residual.float(), x.dtype)
     values = summed.float()
     inverse_rms = torch.rsqrt(values.square().sum(dim=1, keepdim=True) * inverse_features + epsilon)
     normalized = (values * inverse_rms * (weight.float() + weight_offset)).to(x.dtype)
@@ -372,8 +373,12 @@ def weighted_rms_norm(x, weight, inverse_features, epsilon):
     return (rms_norm(values, inverse_features, epsilon) * weight.float()).to(x.dtype)
 
 
+def _round_residual(value, dtype):
+    return value if dtype in (torch.float32, torch.float64) else author_round(value, dtype)
+
+
 def fused_add_rms_norm(x, residual, weight, inverse_features, epsilon, weight_offset):
-    summed = (x.float() + residual.float()).to(x.dtype)
+    summed = _round_residual(x.float() + residual.float(), x.dtype)
     summed_f32 = summed.float()
     inverse_rms = torch.rsqrt(
         summed_f32.square().sum(dim=1, keepdim=True) * inverse_features + epsilon

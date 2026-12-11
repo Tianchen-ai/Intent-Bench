@@ -1,6 +1,7 @@
 """An explicit correctness environment; never a cross-device performance baseline."""
 from dataclasses import replace
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -9,6 +10,29 @@ import traceback
 from compilerinfra_bench import evaluate_outputs, summarize_size_scaling
 
 from .model import Result
+
+
+def author_round(value, dtype):
+    """Evaluate an explicit narrowing in the author program.
+
+    The FP64 oracle normally keeps the value before a storage cast as its
+    error reference. An intermediate author cast must feed its rounded bits
+    into subsequent arithmetic, including when the result is widened again.
+    """
+    import torch
+
+    with torch._C.DisableTorchFunction():
+        if value.dtype == torch.float64 and dtype in (torch.float16, torch.bfloat16):
+            # ATen can convert double via float on CPU. Round once on the
+            # destination grid so float32 midpoint ties cannot alter the result.
+            info = torch.finfo(dtype)
+            precision = 1 - int(math.log2(info.eps))
+            min_step = int(math.log2(info.tiny)) + 1 - precision
+            exponent = torch.frexp(value).exponent
+            one = value.new_ones(()).expand_as(value)
+            step = torch.ldexp(one, (exponent - precision).clamp_min(min_step))
+            value = (value / step).round() * step
+        return value.to(dtype)
 
 
 def validate_request(request, directory, rows):
@@ -62,7 +86,6 @@ def validate_request(request, directory, rows):
                 "PYTHONDONTWRITEBYTECODE": "1",
             },
             cpu_affinity=local.cpus,
-            device=local.device,
         )
         workspace.fetch("validation", directory / "artifacts/oracle-validation")
         if code:

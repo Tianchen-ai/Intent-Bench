@@ -283,52 +283,15 @@ def _oracle(name, case, data):
         probabilities = np.exp(scores - scores.max(-1, keepdims=True))
         return ((probabilities / probabilities.sum(-1, keepdims=True)) @ v).astype(q.dtype)
 
-    import torch
+    row_modes = {
+        "sliding_window_attention": "window",
+        "alibi_attention": "alibi",
+        "attention_unscaled_max": "unscaled",
+    }
+    if name in row_modes:
+        from ..references.aten_rows import row_attention
 
-    if name == "sliding_window_attention":
-        q, k, v, scale, window = data
-        qf, kf, vf = q.float(), k.float(), v.float()
-        group = q.shape[1] // k.shape[1]
-        kf = kf.repeat_interleave(group, dim=1)
-        vf = vf.repeat_interleave(group, dim=1)
-        s = q.shape[2]
-        q_idx = torch.arange(s)[:, None]
-        k_idx = torch.arange(k.shape[2])[None, :]
-        mask = (k_idx <= q_idx) & (k_idx > (q_idx - window))
-        scores = torch.matmul(qf, kf.transpose(-1, -2)) * scale
-        scores = scores.masked_fill(~mask[None, None, :, :], float("-inf"))
-        probs = torch.softmax(scores, dim=-1).to(q.dtype).float()
-        return torch.matmul(probs, vf).to(v.dtype)
-
-    if name == "alibi_attention":
-        q, k, v, slopes, scale = data
-        qf, kf, vf = q.float(), k.float(), v.float()
-        group = q.shape[1] // k.shape[1]
-        kf = kf.repeat_interleave(group, dim=1)
-        vf = vf.repeat_interleave(group, dim=1)
-        s = q.shape[2]
-        q_idx = torch.arange(s, dtype=torch.float32)[:, None]
-        k_idx = torch.arange(k.shape[2], dtype=torch.float32)[None, :]
-        bias = slopes[:, None, None] * (k_idx - q_idx)[None, :, :]
-        causal = k_idx <= q_idx
-        scores = torch.matmul(qf, kf.transpose(-1, -2)) * scale + bias[None, :, :, :]
-        scores = scores.masked_fill(~causal[None, None, :, :], float("-inf"))
-        probs = torch.softmax(scores, dim=-1).to(q.dtype).float()
-        return torch.matmul(probs, vf).to(v.dtype)
-
-    if name == "attention_unscaled_max":
-        q, k, v, scale = data
-        qf, kf, vf = q.float(), k.float(), v.float()
-        group = q.shape[-3] // k.shape[-3]
-        kf = kf.repeat_interleave(group, dim=-3)
-        vf = vf.repeat_interleave(group, dim=-3)
-        s = q.shape[-2]
-        q_idx = torch.arange(s)[:, None]
-        k_idx = torch.arange(k.shape[-2])[None, :]
-        scores = torch.matmul(qf, kf.transpose(-1, -2)) * scale
-        scores = scores.masked_fill(~(k_idx <= q_idx), float("-inf"))
-        probs = torch.softmax(scores, dim=-1).to(q.dtype).float()
-        return torch.matmul(probs, vf).to(v.dtype)
+        return row_attention(row_modes[name], *data)
 
     if name == "retention_recurrence":
         from ..references.aten_rows import ordered_retention
@@ -346,22 +309,9 @@ def _oracle(name, case, data):
         return paged_split_decode(*data)
 
     if name == "flash_attention_backward":
-        q, k, v, saved, dy, log2_lse, scale = data
-        # A backward invocation consumes these particular saved tensors. A
-        # second forward, especially under FP64 promotion, changes the input.
-        query = q.detach().float().requires_grad_(True)
-        key = k.detach().float().requires_grad_(True)
-        scores = (query @ key.transpose(-1, -2)) * scale
-        causal = torch.ones(scores.shape[-2:], dtype=torch.bool, device=q.device).tril()
-        prob = (scores.detach() - log2_lse.float().unsqueeze(-1) * math.log(2)).masked_fill(
-            ~causal, -math.inf
-        ).exp()
-        delta = (saved.float() * dy.float()).sum(-1, keepdim=True)
-        dp = dy.float() @ v.float().transpose(-1, -2)
-        ds = (prob * (dp - delta)).to(q.dtype).float()
-        dq, dk = torch.autograd.grad(scores, (query, key), ds)
-        dv = prob.to(v.dtype).float().transpose(-1, -2) @ dy.float()
-        return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype)
+        from ..references.aten_rows import flash_backward
+
+        return flash_backward(*data)
 
     raise KeyError(name)
 

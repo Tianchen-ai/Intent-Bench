@@ -46,7 +46,9 @@ def prepare(name, implementation, arguments, environment):
     elif implementation == "oracle":
         from ..references import pytorch_cpu as cpu_runtime
         if name == "attention":
-            run = lambda: cpu_runtime.flash_attention_bf16_fwd(*arguments)
+            from .aten_rows import row_attention
+
+            run = lambda: row_attention("causal", *arguments)
         elif name == "mamba_chunk_state":
             run = lambda: cpu_runtime.mamba_chunk_state_bf16_fwd(*arguments)
         elif name == "paged_decode":

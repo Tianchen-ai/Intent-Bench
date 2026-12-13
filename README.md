@@ -1,6 +1,6 @@
 # IntentDSL Bench
 
-<!-- SCOREBOARD-INLINE:START -->当前五出口同语义计分板覆盖 **367** 个完整调用（**348** 项同机同语义配对：**200 快、126 平、22 慢**，另有 **19** 项无同语义设备参照，主对照取同设备最快成熟实现）。[逐项计时与设备](https://github.com/Tianchen-ai/Intent/blob/main/doc/scoreboard.md)<!-- SCOREBOARD-INLINE:END -->
+<!-- SCOREBOARD-INLINE:START -->当前五出口同语义计分板覆盖 **789** 个完整调用（**764** 项同机同语义配对：**419 快、187 平、158 慢**，另有 **25** 项无同语义设备参照，主对照取同设备最快成熟实现）。[逐项计时与设备](https://github.com/Tianchen-ai/Intent/blob/main/doc/scoreboard.md)<!-- SCOREBOARD-INLINE:END -->
 
 独立的算子正确性检查与性能比较工具。[English](README.en.md) · [第三方来源](THIRD_PARTY.md)
 

@@ -81,3 +81,9 @@ x86-weft,weft,corpus/triton/flaggems_histogram,N8388608-bins256-fp32,缺参照�
 x86-weft,weft,corpus/triton/flash_attention_backward,B2-H16-S2048-D128-fp16-causal,缺参照实现,旧 Bench 未登记或未调度同设备完整调用,补齐,aten:sdpa,作者 exp2 已显式 afn、FTZ（融合 SDPA 正式主行）
 x86-weft,weft,corpus/triton/fused_add_rms_norm,8192x4096-bf16,缺参照实现,旧 Bench 未登记或未调度同设备完整调用,补齐,aten:cpu,作者默认
 x86-weft,weft,corpus/triton/moe_expert_projection,T2048-E8-top2-4096x14336-bf16,缺参照实现,旧 Bench 未登记或未调度同设备完整调用,补齐,aten:cpu,作者默认
+sg2044,weft,group7/awq_int4_gemm,256x4096x4096-g128-awq,参照跑不了,inductor/torch/aten:cpu timeout,参照跑不了,,同设备全部已声明 CPU 候选（inductor/torch/aten:cpu）单次测量均超出 1500s 超时预算（无原生 INT4 AWQ 反量化 GEMM CPU 算子）
+sg2044,weft,program/cholesky,author,参照跑不了,inductor/torch/aten:cpu preparation_failed (PyTorch built without LAPACK),参照跑不了,,当前平台 PyTorch CPU 轮子未编译链接 LAPACK，同设备全部 CPU 候选（inductor/torch/aten:cpu）调用 torch.linalg.cholesky 均报 RuntimeError，算子数值正确性已通过远端离线双精度 Oracle 验证
+rvv-v100,weft,group7/awq_int4_gemm,256x4096x4096-g128-awq,参照跑不了,inductor/torch/aten:cpu timeout,参照跑不了,,同设备全部已声明 CPU 候选（inductor/torch/aten:cpu）单次测量均超出 1500s 超时预算（无原生 INT4 AWQ 反量化 GEMM CPU 算子）
+rvv-v100,weft,program/cholesky,author,参照跑不了,inductor/torch/aten:cpu preparation_failed (PyTorch built without LAPACK),参照跑不了,,当前平台 PyTorch CPU 轮子未编译链接 LAPACK，同设备全部 CPU 候选（inductor/torch/aten:cpu）调用 torch.linalg.cholesky 均报 RuntimeError，算子数值正确性已通过远端离线双精度 Oracle 验证
+k1,weft,group7/awq_int4_gemm,256x4096x4096-g128-awq,参照跑不了,inductor/torch/aten:cpu timeout,参照跑不了,,同设备全部已声明 CPU 候选（inductor/torch/aten:cpu）单次测量均超出 1800s 超时预算（无原生 INT4 AWQ 反量化 GEMM CPU 算子）
+k3-a100,weft,group7/awq_int4_gemm,256x4096x4096-g128-awq,参照跑不了,inductor preparation_failed (Python 3.14); torch/aten:cpu timeout,参照跑不了,,Python 3.14 尚不支持 torch.compile（inductor preparation_failed），其余同设备已声明 CPU 候选（torch/aten:cpu）单次测量均超出 1500s 超时预算（无原生 INT4 AWQ 反量化 GEMM CPU 算子）
